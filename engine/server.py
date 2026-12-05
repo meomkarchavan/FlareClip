@@ -1,0 +1,273 @@
+"""FlareClip Local Fast Engine HTTP + SSE server (http://localhost:8765)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Literal, Optional
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+
+from engine.exporter import (
+    detect_gpu_encoder,
+    export_clip,
+    export_montage,
+    has_ffmpeg,
+    has_ytdlp,
+)
+
+app = FastAPI(title="FlareClip Local Fast Engine", version="1.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:4173",
+        "http://127.0.0.1:4173",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ],
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class NormalizedRectModel(BaseModel):
+    x: float
+    y: float
+    w: float
+    h: float
+
+
+class NormalizedPointModel(BaseModel):
+    x: float
+    y: float
+
+
+class CriticalOpsRoisModel(BaseModel):
+    killFeedRoi: NormalizedRectModel
+    medalLabelRoi: NormalizedRectModel
+    roundBannerRoi: Optional[NormalizedRectModel] = None
+    bannerRoi: Optional[NormalizedRectModel] = None
+    topRightHpRoi: NormalizedRectModel
+    leftAlivePips: List[NormalizedPointModel] = Field(default_factory=list)
+    rightAlivePips: List[NormalizedPointModel] = Field(default_factory=list)
+
+
+class ScanStartRequest(BaseModel):
+    sourceType: Literal["local", "youtube"]
+    source: str
+    usernameAliases: List[str] = Field(default_factory=list)
+    rois: CriticalOpsRoisModel
+    rangeStartSec: Optional[float] = None
+    rangeEndSec: Optional[float] = None
+
+
+class ExportClipItem(BaseModel):
+    id: Optional[str] = None
+    title: Optional[str] = None
+    startSec: float
+    endSec: float
+    aspectPreset: Optional[Literal["16:9", "9:16-center", "9:16-split"]] = None
+
+
+class ExportRequest(BaseModel):
+    sourceType: Literal["local", "youtube"]
+    source: str
+    mode: Literal["clips", "montage"] = "clips"
+    aspectPreset: Literal["16:9", "9:16-center", "9:16-split"] = "16:9"
+    clips: List[ExportClipItem]
+    outputDir: str = "exports"
+    filename: Optional[str] = None
+
+
+@dataclass
+class ScanJob:
+    job_id: str
+    request: ScanStartRequest
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    queue: asyncio.Queue = field(default_factory=asyncio.Queue)
+    clips: List[Dict[str, Any]] = field(default_factory=list)
+    events: List[Dict[str, Any]] = field(default_factory=list)
+    status: str = "running"  # running | done | stopped | error
+    error: Optional[str] = None
+    loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def emit(self, event_name: str, data: Any) -> None:
+        if self.loop is None:
+            return
+        self.loop.call_soon_threadsafe(self.queue.put_nowait, (event_name, data))
+
+
+JOBS: Dict[str, ScanJob] = {}
+
+
+def _run_scan_job(job: ScanJob) -> None:
+    try:
+        from engine import cops_scanner  # type: ignore
+
+        player_name = job.request.usernameAliases[0] if job.request.usernameAliases else ""
+
+        def on_progress_cb(payload: Dict[str, Any]) -> None:
+            ev_type = payload.get("type", "progress")
+            if ev_type == "event":
+                ev = payload.get("event", payload)
+                job.events.append(ev)
+                job.emit("event", ev)
+            elif ev_type == "clips":
+                clips_list = payload.get("clips", [])
+                job.clips = clips_list
+                job.emit("clips", {"clips": clips_list})
+            else:
+                job.emit("progress", payload)
+
+        result = cops_scanner.scan_vod(
+            source=job.request.source,
+            player_name=player_name,
+            cancel_event=job.cancel_event,
+            progress_cb=on_progress_cb,
+        )
+
+        if isinstance(result, dict):
+            final_events = result.get("events", [])
+            for ev in final_events:
+                if ev not in job.events:
+                    job.events.append(ev)
+                    job.emit("event", ev)
+            final_clips = result.get("clips", job.clips)
+        elif isinstance(result, list):
+            final_clips = result
+        else:
+            final_clips = job.clips
+
+        job.clips = final_clips
+        job.emit("clips", {"clips": job.clips})
+        if job.cancel_event.is_set() or (isinstance(result, dict) and result.get("cancelled")):
+            job.status = "stopped"
+            job.emit("done", {"status": "stopped", "clips": job.clips})
+        else:
+            job.status = "done"
+            job.emit("done", {"status": "done", "clips": job.clips})
+    except Exception as exc:
+        job.status = "error"
+        job.error = str(exc)
+        job.emit("error", {"message": str(exc)})
+
+
+@app.get("/health")
+def health() -> Dict[str, Any]:
+    return {
+        "ok": True,
+        "ffmpeg": has_ffmpeg(),
+        "ytdlp": has_ytdlp(),
+        "gpuEncoder": detect_gpu_encoder(),
+    }
+
+
+@app.post("/scan/start")
+async def scan_start(req: ScanStartRequest) -> Dict[str, str]:
+    job_id = uuid.uuid4().hex[:12]
+    loop = asyncio.get_running_loop()
+    job = ScanJob(job_id=job_id, request=req, loop=loop)
+    JOBS[job_id] = job
+
+    worker = threading.Thread(target=_run_scan_job, args=(job,), daemon=True)
+    worker.start()
+
+    return {"jobId": job_id}
+
+
+@app.get("/scan/{job_id}/events")
+async def scan_events(job_id: str) -> StreamingResponse:
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Scan job '{job_id}' not found")
+
+    async def event_stream():
+        while True:
+            event_name, data = await job.queue.get()
+            payload = json.dumps(data, ensure_ascii=False)
+            yield f"event: {event_name}\ndata: {payload}\n\n"
+            if event_name in ("done", "error"):
+                break
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.post("/scan/{job_id}/stop")
+def scan_stop(job_id: str) -> Dict[str, Any]:
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Scan job '{job_id}' not found")
+
+    job.cancel_event.set()
+    if job.status == "running":
+        job.status = "stopped"
+    return {
+        "ok": True,
+        "jobId": job_id,
+        "status": job.status,
+        "clips": job.clips,
+    }
+
+
+@app.post("/export")
+def export_endpoint(req: ExportRequest) -> Dict[str, Any]:
+    if not req.clips:
+        raise HTTPException(status_code=400, detail="No clips provided")
+
+    encoder = detect_gpu_encoder()
+    try:
+        if req.mode == "montage":
+            out_path = export_montage(
+                source_type=req.sourceType,
+                source=req.source,
+                clips=[c.model_dump() for c in req.clips],
+                aspect_preset=req.aspectPreset,
+                output_dir=req.outputDir,
+                filename=req.filename,
+                gpu_encoder=encoder,
+            )
+            return {"ok": True, "paths": [out_path], "gpuEncoder": encoder}
+
+        paths: List[str] = []
+        for idx, clip in enumerate(req.clips):
+            preset = clip.aspectPreset or req.aspectPreset
+            name = clip.title or clip.id or f"clip_{idx + 1}"
+            out_path = export_clip(
+                source_type=req.sourceType,
+                source=req.source,
+                start_sec=clip.startSec,
+                end_sec=clip.endSec,
+                aspect_preset=preset,
+                output_dir=req.outputDir,
+                filename=name,
+                gpu_encoder=encoder,
+            )
+            paths.append(out_path)
+        return {"ok": True, "paths": paths, "gpuEncoder": encoder}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run("engine.server:app", host="127.0.0.1", port=8765, reload=False)

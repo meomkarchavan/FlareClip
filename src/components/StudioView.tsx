@@ -11,6 +11,7 @@ import {
   FileJson,
   Film,
   Layers,
+  Link2,
   Monitor,
   Pause,
   Play,
@@ -23,7 +24,16 @@ import {
   Trash2,
   Upload,
   X,
+  Zap,
 } from 'lucide-react';
+import {
+  checkHealth,
+  exportClips,
+  LocalEngineHealth,
+  startScan,
+  stopScan,
+  subscribeScanEvents,
+} from '../cv/localEngineClient';
 import { CRITICAL_OPS_PRESET } from '../cv/presets';
 import {
   AlivePipsConfig,
@@ -327,6 +337,12 @@ export const StudioView: React.FC<StudioViewProps> = ({
   const [exportProgress, setExportProgress] = useState<number>(0);
   const [showGuideModal, setShowGuideModal] = useState<boolean>(false);
 
+  // Local Fast Engine State (optional, falls back to browser mode when offline)
+  const [localEngineHealth, setLocalEngineHealth] = useState<LocalEngineHealth | null>(null);
+  const [youtubeUrl, setYoutubeUrl] = useState<string>('');
+  const localScanJobIdRef = useRef<string | null>(null);
+  const localScanUnsubRef = useRef<(() => void) | null>(null);
+
   // DOM & Canvas Refs
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -337,6 +353,18 @@ export const StudioView: React.FC<StudioViewProps> = ({
   const scanAbortRef = useRef<boolean>(false);
 
   const hasVideo = Boolean(uploadedVideoUrl);
+  const canScan = hasVideo || Boolean(localEngineHealth?.ok && youtubeUrl.trim());
+
+  useEffect(() => {
+    let active = true;
+    checkHealth().then((health) => {
+      if (active) setLocalEngineHealth(health);
+    });
+    return () => {
+      active = false;
+      localScanUnsubRef.current?.();
+    };
+  }, []);
 
   const selectedClip = useMemo(
     () => clips.find((c) => c.id === selectedClipId) ?? null,
@@ -1038,7 +1066,108 @@ export const StudioView: React.FC<StudioViewProps> = ({
   // Full-Video & 3-4hr+ Stream Local Scanner (Critical Ops 4-layer OCR/HSV + Audio boost)
   const runFullScan = useCallback(async () => {
     if (isScanning) {
+      if (localScanJobIdRef.current) {
+        const jobId = localScanJobIdRef.current;
+        localScanJobIdRef.current = null;
+        localScanUnsubRef.current?.();
+        localScanUnsubRef.current = null;
+        try {
+          const partialClips = await stopScan(jobId);
+          if (partialClips.length > 0) {
+            setClips(partialClips);
+            setSelectedClipId((prev) => prev || partialClips[0].id);
+          }
+          setStatusMessage(`Local Fast Engine scan stopped (${partialClips.length} clips).`);
+        } catch (err) {
+          setStatusMessage(err instanceof Error ? err.message : 'Failed to stop local scan.');
+        } finally {
+          setIsScanning(false);
+        }
+        return;
+      }
       scanAbortRef.current = true;
+      return;
+    }
+
+    const trimmedYoutubeUrl = youtubeUrl.trim();
+    if (localEngineHealth?.ok && (trimmedYoutubeUrl || hasVideo)) {
+      setCropTarget(null);
+      setIsScanning(true);
+      setScanProgress(0);
+      setIsPlaying(false);
+      setEvents([]);
+      setClips([]);
+      setStatusMessage(
+        trimmedYoutubeUrl
+          ? 'Starting Local Fast Engine YouTube VOD scan...'
+          : 'Starting Local Fast Engine scan...'
+      );
+
+      const usernameAliases = ocrConfig.playerName
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      try {
+        const { jobId } = await startScan({
+          sourceType: trimmedYoutubeUrl ? 'youtube' : 'local',
+          source: trimmedYoutubeUrl || uploadedVideoName,
+          usernameAliases,
+          rois: {
+            killFeedRoi: ocrConfig.roi,
+            medalLabelRoi: medalLabelConfig.roi,
+            roundBannerRoi: bannerConfig.roi,
+            topRightHpRoi,
+            leftAlivePips: alivePipsConfig.left,
+            rightAlivePips: alivePipsConfig.right,
+          },
+          rangeStartSec: scanSettings.rangeStartSec > 0 ? scanSettings.rangeStartSec : undefined,
+          rangeEndSec:
+            scanSettings.rangeEndSec > 0 && scanSettings.rangeEndSec < durationSec
+              ? scanSettings.rangeEndSec
+              : undefined,
+        });
+
+        localScanJobIdRef.current = jobId;
+        localScanUnsubRef.current = subscribeScanEvents(jobId, {
+          onProgress: (p) => {
+            setScanProgress(Math.min(100, Math.max(0, Math.round(p.progress))));
+            if (p.message) setStatusMessage(p.message);
+          },
+          onEvent: (ev) => {
+            setEvents((prev) => [...prev, ev]);
+          },
+          onClips: (incomingClips) => {
+            setClips(incomingClips);
+            if (incomingClips.length > 0) {
+              setSelectedClipId((prev) => prev || incomingClips[0].id);
+            }
+          },
+          onDone: (finalClips) => {
+            if (finalClips && finalClips.length > 0) {
+              setClips(finalClips);
+              setSelectedClipId((prev) => prev || finalClips[0].id);
+            }
+            localScanJobIdRef.current = null;
+            localScanUnsubRef.current = null;
+            setScanProgress(100);
+            setIsScanning(false);
+            setStatusMessage('Local Fast Engine scan complete.');
+          },
+          onError: (errMsg) => {
+            localScanJobIdRef.current = null;
+            localScanUnsubRef.current = null;
+            setIsScanning(false);
+            setStatusMessage(`Local Fast Engine error: ${errMsg}`);
+          },
+        });
+      } catch (err) {
+        localScanJobIdRef.current = null;
+        setIsScanning(false);
+        setStatusMessage(
+          err instanceof Error ? err.message : 'Failed to start Local Fast Engine scan.'
+        );
+      }
       return;
     }
 
@@ -2215,6 +2344,50 @@ export const StudioView: React.FC<StudioViewProps> = ({
     );
   };
 
+  const handleNativeExport = async (
+    segments: HighlightClip[],
+    mode: 'clips' | 'montage',
+    filename: string
+  ) => {
+    if (!localEngineHealth?.ok || segments.length === 0 || isExporting) return;
+    const trimmedYoutubeUrl = youtubeUrl.trim();
+    const sourceType: 'local' | 'youtube' = trimmedYoutubeUrl ? 'youtube' : 'local';
+    const source = trimmedYoutubeUrl || uploadedVideoName;
+    if (!source) {
+      setStatusMessage('Load a local video or paste a YouTube URL before exporting.');
+      return;
+    }
+    setIsExporting(true);
+    setExportProgress(10);
+    setStatusMessage(`Exporting 1080p60 native ${mode === 'montage' ? 'montage' : 'clip'}...`);
+    try {
+      const res = await exportClips({
+        sourceType,
+        source,
+        mode,
+        aspectPreset: segments[0].aspectPreset,
+        clips: segments.map((c) => ({
+          id: c.id,
+          title: c.title,
+          startSec: c.startSec,
+          endSec: c.endSec,
+          aspectPreset: c.aspectPreset,
+        })),
+        filename,
+      });
+      setExportProgress(100);
+      setStatusMessage(
+        res.paths?.length
+          ? `1080p60 Native Export saved: ${res.paths.join(', ')}`
+          : '1080p60 Native Export complete.'
+      );
+    } catch (err) {
+      setStatusMessage(err instanceof Error ? err.message : '1080p60 Native Export failed.');
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
   // Export structured CandidateMoment JSON manifest
   const exportDetectionManifestJson = () => {
     const payload = {
@@ -2343,6 +2516,25 @@ export const StudioView: React.FC<StudioViewProps> = ({
               <Upload className="h-3.5 w-3.5" />
               {hasVideo ? 'Change Video' : 'Upload Video'}
             </button>
+
+            {localEngineHealth?.ok && (
+              <>
+                <div className="flex items-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#09090B] px-2.5 py-1">
+                  <Link2 className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
+                  <input
+                    type="text"
+                    value={youtubeUrl}
+                    onChange={(e) => setYoutubeUrl(e.target.value)}
+                    placeholder="Paste YouTube URL"
+                    className="w-44 bg-transparent text-xs text-zinc-200 placeholder:text-zinc-500 focus:outline-none"
+                  />
+                </div>
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-400 whitespace-nowrap shrink-0">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                  Local Fast Engine
+                </span>
+              </>
+            )}
           </div>
 
           <div className="flex items-center gap-2.5">
@@ -2372,7 +2564,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
             <button
               type="button"
               onClick={runFullScan}
-              disabled={!hasVideo || isExporting}
+              disabled={!canScan || isExporting}
               className="inline-flex items-center gap-2 rounded-lg bg-[#FF5420] px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#FF6B3D] disabled:opacity-45 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <ScanSearch className="h-3.5 w-3.5" />
@@ -2992,6 +3184,24 @@ export const StudioView: React.FC<StudioViewProps> = ({
                       <Download className="h-3.5 w-3.5" />
                       Export Clip (.webm)
                     </button>
+
+                    {localEngineHealth?.ok && (
+                      <button
+                        type="button"
+                        disabled={isExporting}
+                        onClick={() =>
+                          handleNativeExport(
+                            [selectedClip],
+                            'clips',
+                            selectedClip.title.toLowerCase().replace(/[^a-z0-9]+/g, '-')
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-2 text-xs font-semibold text-emerald-300 transition-colors hover:bg-emerald-500/25 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Zap className="h-3.5 w-3.5" />
+                        1080p60 Native Export
+                      </button>
+                    )}
                   </div>
                 </div>
 
