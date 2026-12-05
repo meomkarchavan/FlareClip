@@ -1,5 +1,12 @@
 import React, { useRef, useState } from 'react';
-import { ArrowRight, Crosshair, Layers, ShieldCheck, Trophy, Upload, Users } from 'lucide-react';
+import { ArrowRight, Crosshair, Layers, ShieldCheck, Trash2, Trophy, Upload, Users } from 'lucide-react';
+import {
+  clearAllVodMemory,
+  deleteVodMemory,
+  formatRelativeTime,
+  listRecentVods,
+  VodMemoryEntry,
+} from '../cv/vodMemoryStore';
 import { UsageGuideSection } from './UsageGuideSection';
 
 interface HomeViewProps {
@@ -52,6 +59,9 @@ const DETECTORS = [
 export const HomeView: React.FC<HomeViewProps> = ({ onOpenStudio }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const [recentVods, setRecentVods] = useState<VodMemoryEntry[]>(() =>
+    listRecentVods(),
+  );
 
   const handleFileSelected = (file: File | undefined) => {
     if (!file) return;
@@ -123,6 +133,78 @@ export const HomeView: React.FC<HomeViewProps> = ({ onOpenStudio }) => {
                 <div className="mt-0.5 text-xs text-zinc-400">Adaptive OCR scaling</div>
               </div>
             </div>
+
+            {recentVods.length > 0 && (
+              <div className="mt-6 rounded-xl border border-white/[0.08] bg-[#111115] p-3.5">
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Recent Scans
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      clearAllVodMemory();
+                      setRecentVods([]);
+                    }}
+                    className="text-[11px] text-zinc-500 hover:text-zinc-200 cursor-pointer"
+                  >
+                    Clear History
+                  </button>
+                </div>
+                <div className="space-y-1.5">
+                  {recentVods.slice(0, 5).map((entry) => {
+                    const topTags = Array.from(
+                      new Set(entry.clips.flatMap((c) => c.tags || [])),
+                    ).slice(0, 2);
+                    return (
+                      <div
+                        key={entry.id}
+                        className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-white/[0.02] px-2.5 py-1.5 hover:border-white/15"
+                      >
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenStudio({
+                              triggerUpload: entry.sourceType === 'local',
+                            })
+                          }
+                          className="min-w-0 flex-1 text-left cursor-pointer"
+                        >
+                          <div className="truncate text-xs font-medium text-zinc-200">
+                            {entry.title}
+                          </div>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-zinc-400">
+                            <span className="rounded bg-white/10 px-1.5 py-0.5 text-zinc-200">
+                              {entry.clips.length} clips
+                            </span>
+                            {topTags.map((tag) => (
+                              <span
+                                key={tag}
+                                className="rounded bg-[#FF5420]/15 px-1.5 py-0.5 text-[#FF6B3D]"
+                              >
+                                {tag}
+                              </span>
+                            ))}
+                            <span>{formatRelativeTime(entry.updatedAt)}</span>
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          title="Forget"
+                          onClick={() => {
+                            deleteVodMemory(entry.id);
+                            setRecentVods(listRecentVods());
+                          }}
+                          className="rounded p-1 text-zinc-500 hover:bg-white/10 hover:text-red-400 cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Right Column: Interactive Dropzone + Critical Ops Renewed HUD Blueprint */}
