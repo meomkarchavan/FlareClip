@@ -126,10 +126,10 @@ export function drawHudGuideOverlay(
 
 /**
  * 0.05ms Defuse Alive-Pip Clutch Counter for Critical Ops Renewed.
- * Samples a 6x10px box around each of the 5 left and 5 right pip centers.
- * A pip counts as ALIVE if >= 35% of pixels in its 6x10px box have HSV saturation > 0.30 and value > 0.43.
- * If one team has 1 pip alive and the opposing team has >= 2 pips alive (and both teams have >= 1 lit pip,
- * confirming Defuse mode rather than TDM), tags clutchContext as "1vX" (1v2..1v5).
+ * Samples a 6x10px box around each of the 5 left (local team) and 5 right (enemy team) pip centers.
+ * A pip counts as ALIVE if >= 35% of pixels in its 6x10px box have HSV saturation > 0.24 and value > 0.36.
+ * In Critical Ops Defuse, the local player's team is ALWAYS leftAlivePips (even after halftime).
+ * ONLY tags clutchContext = "1vX" when leftAlive === 1 AND rightAlive >= 2 (never when enemy is 1vX).
  */
 let pipScratchCanvas: HTMLCanvasElement | null = null;
 let pipScratchCtx: CanvasRenderingContext2D | null = null;
@@ -194,7 +194,7 @@ export function inspectDefuseAlivePips(
       const min = Math.min(rn, gn, bn);
       const v = max;
       const s = max === 0 ? 0 : (max - min) / max;
-      if (s > 0.3 && v > 0.43) alivePixels++;
+      if (s > 0.24 && v > 0.36) alivePixels++;
     }
     return alivePixels / pixelCount >= 0.35;
   };
@@ -205,13 +205,10 @@ export function inspectDefuseAlivePips(
   const rightAlive = rightStates.filter(Boolean).length;
   const isDefuseActive = leftAlive >= 1 && rightAlive >= 1;
 
+  // Local player's team is ALWAYS leftAlivePips; only a clutch when leftAlive === 1 && rightAlive >= 2
   let clutchContext: string | undefined;
-  if (isDefuseActive) {
-    if (leftAlive === 1 && rightAlive >= 2) {
-      clutchContext = `1v${rightAlive}`;
-    } else if (rightAlive === 1 && leftAlive >= 2) {
-      clutchContext = `1v${leftAlive}`;
-    }
+  if (isDefuseActive && leftAlive === 1 && rightAlive >= 2) {
+    clutchContext = `1v${rightAlive}`;
   }
 
   return {
@@ -302,21 +299,227 @@ function collectClipSources(cluster: DetectedEvent[], hasClutchContext: boolean)
   return order.filter((s) => set.has(s));
 }
 
+const KILL_CATEGORY_PRIORITY: Record<EventCategory, number> = {
+  ace: 7,
+  multi_kill: 6,
+  wallbang: 5,
+  noscope: 4,
+  knife: 3,
+  headshot: 2,
+  kill: 1,
+  clutch: 6,
+  round_win: 0,
+  victory: 0,
+  death: 0,
+  custom: 0,
+};
+
+const MEDAL_TAG_STREAK_FLOOR: Partial<Record<NonNullable<DetectedEvent['medalTag']>, number>> = {
+  double: 2,
+  triple: 3,
+  quadruple: 4,
+  ace: 5,
+};
+
+function getEventStreakFloor(ev: DetectedEvent): number {
+  const fromCount = ev.streakCount ?? 0;
+  const fromTag = ev.medalTag ? MEDAL_TAG_STREAK_FLOOR[ev.medalTag] ?? 0 : 0;
+  const fromCategory = ev.category === 'ace' ? 5 : 0;
+  return Math.max(fromCount, fromTag, fromCategory);
+}
+
+function hasKillfeedSource(ev: DetectedEvent): boolean {
+  return ev.source === 'ocr' || Boolean(ev.fusedSources?.includes('killfeed'));
+}
+
+function hasMedalSource(ev: DetectedEvent): boolean {
+  return (
+    ev.source === 'medal_ocr' ||
+    Boolean(ev.fusedSources?.includes('medal_ocr')) ||
+    Boolean(ev.medalBadge || ev.medalTag)
+  );
+}
+
+function pickHigherClutch(a?: string, b?: string): string | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  const na = Number(a.replace('1v', '')) || 0;
+  const nb = Number(b.replace('1v', '')) || 0;
+  return nb > na ? b : a;
+}
+
+function mergeTwoKillEvents(base: DetectedEvent, incoming: DetectedEvent): DetectedEvent {
+  const basePrio = KILL_CATEGORY_PRIORITY[base.category] ?? 0;
+  const incPrio = KILL_CATEGORY_PRIORITY[incoming.category] ?? 0;
+  const richer = incPrio > basePrio ? incoming : base;
+
+  const mergedClutch = pickHigherClutch(base.clutchContext, incoming.clutchContext);
+  const mergedStreak = Math.max(getEventStreakFloor(base), getEventStreakFloor(incoming)) || undefined;
+
+  const mergedSources = Array.from(
+    new Set<ClipSource>([
+      ...(base.fusedSources ?? []),
+      ...(incoming.fusedSources ?? []),
+      ...(hasMedalSource(base) || hasMedalSource(incoming) ? (['medal_ocr'] as ClipSource[]) : []),
+      ...(hasKillfeedSource(base) || hasKillfeedSource(incoming)
+        ? (['killfeed'] as ClipSource[])
+        : []),
+      ...(mergedClutch ? (['alive_pips'] as ClipSource[]) : []),
+    ])
+  );
+
+  const pickSpecificTag = (a?: string, b?: string): string | undefined => {
+    if (a && a !== 'Kill' && b && b !== 'Kill') {
+      return incPrio > basePrio ? b : a;
+    }
+    if (b && b !== 'Kill') return b;
+    if (a && a !== 'Kill') return a;
+    return a ?? b;
+  };
+
+  const mergedTag = pickSpecificTag(base.tag, incoming.tag) ?? richer.tag ?? 'Kill';
+  const mergedMedalBadge = pickSpecificTag(base.medalBadge, incoming.medalBadge);
+  const mergedMedalTag =
+    (incoming.medalTag && incoming.medalTag !== 'kill' ? incoming.medalTag : undefined) ??
+    (base.medalTag && base.medalTag !== 'kill' ? base.medalTag : undefined) ??
+    incoming.medalTag ??
+    base.medalTag;
+
+  const killfeedDetail =
+    base.source === 'ocr'
+      ? base.detailText
+      : incoming.source === 'ocr'
+      ? incoming.detailText
+      : base.detailText ?? incoming.detailText;
+
+  return {
+    ...base,
+    category: richer.category,
+    fusedSources: mergedSources,
+    tag: mergedTag,
+    medalBadge: mergedMedalBadge,
+    medalTag: mergedMedalTag,
+    streakCount: mergedStreak,
+    clutchContext: mergedClutch,
+    nccScore: Math.max(base.nccScore, incoming.nccScore),
+    detailText: killfeedDetail,
+    ruleName:
+      mergedSources.includes('medal_ocr') && mergedSources.includes('killfeed')
+        ? `Kill-Feed + Medal (${mergedTag})`
+        : richer.ruleName,
+    color: mergedClutch
+      ? '#FF5420'
+      : richer.category === 'ace' || richer.category === 'multi_kill'
+      ? '#FF5420'
+      : richer.category === 'headshot'
+      ? '#F59E0B'
+      : richer.color,
+  };
+}
+
+/**
+ * Fuses and deduplicates visual kill events BEFORE kill counting and clustering:
+ * - Any unpaired Kill-Feed kill and Medal-Label OCR kill/headshot/wallbang/noscope/knife/streak
+ *   within 3.2s fuse into ONE logical kill (keeping richer medal tags AND both source badges,
+ *   counting as 1 kill instead of 2).
+ * - Any lingering Kill-Feed kill arriving within [t_win, t_win + 4.5s] after a round_win banner
+ *   fuses into the preceding round-winning kill (within 5.5s) instead of inflating the kill count.
+ * - Same-kill generic "Kill" + specific modifier medal ("Headshot"/"Wallbang"/etc.) within 1.5s
+ *   also merge into 1 logical kill.
+ */
+function fuseAndDeduplicateEvents(events: DetectedEvent[]): DetectedEvent[] {
+  const sorted = [...events].sort((a, b) => a.timestampSec - b.timestampSec);
+  const roundWinTimes = sorted
+    .filter((e) => e.category === 'round_win')
+    .map((e) => e.timestampSec);
+
+  const isInPostRoundWinWindow = (t: number): boolean =>
+    roundWinTimes.some((tw) => t >= tw && t <= tw + 4.5);
+
+  const nonKillEvents: DetectedEvent[] = [];
+  const logicalKills: DetectedEvent[] = [];
+
+  for (const ev of sorted) {
+    if (ev.source === 'audio' || !KILL_CATEGORIES.has(ev.category)) {
+      nonKillEvents.push(ev);
+      continue;
+    }
+
+    const evHasMedal = hasMedalSource(ev);
+    const evHasKf = hasKillfeedSource(ev);
+
+    // 1. Cross-source fusion: unpaired Kill-Feed <-> unpaired Medal OCR within 3.2s
+    let fusedIdx = -1;
+    if (evHasMedal !== evHasKf) {
+      for (let i = logicalKills.length - 1; i >= 0; i--) {
+        const cand = logicalKills[i];
+        if (ev.timestampSec - cand.timestampSec > 3.2) break;
+        const candHasMedal = hasMedalSource(cand);
+        const candHasKf = hasKillfeedSource(cand);
+        if (
+          (evHasMedal && !evHasKf && candHasKf && !candHasMedal) ||
+          (evHasKf && !evHasMedal && candHasMedal && !candHasKf)
+        ) {
+          fusedIdx = i;
+          break;
+        }
+      }
+    }
+
+    // 2. Lingering Kill-Feed row within [t_win, t_win + 4.5s] of a round_win banner:
+    //    attach/merge into the round-winning kill if one happened within 5.5s prior
+    if (fusedIdx < 0 && evHasKf && !evHasMedal && isInPostRoundWinWindow(ev.timestampSec)) {
+      for (let i = logicalKills.length - 1; i >= 0; i--) {
+        const cand = logicalKills[i];
+        if (ev.timestampSec - cand.timestampSec <= 5.5) {
+          fusedIdx = i;
+          break;
+        }
+      }
+    }
+
+    // 3. Same-kill Medal OCR double-read (generic "Kill" + specific modifier within 1.5s,
+    //    or identical medalTag within 2.2s)
+    if (fusedIdx < 0 && evHasMedal && !evHasKf) {
+      for (let i = logicalKills.length - 1; i >= 0; i--) {
+        const cand = logicalKills[i];
+        const dt = ev.timestampSec - cand.timestampSec;
+        if (dt > 2.2) break;
+        const sameTagRepeat =
+          Boolean(ev.medalTag) && ev.medalTag === cand.medalTag && dt <= 2.2;
+        const genericPlusSpecific =
+          dt <= 1.5 &&
+          getEventStreakFloor(ev) === 0 &&
+          getEventStreakFloor(cand) === 0 &&
+          (ev.category === 'kill' || cand.category === 'kill') &&
+          hasMedalSource(cand);
+        if (sameTagRepeat || genericPlusSpecific) {
+          fusedIdx = i;
+          break;
+        }
+      }
+    }
+
+    if (fusedIdx >= 0) {
+      logicalKills[fusedIdx] = mergeTwoKillEvents(logicalKills[fusedIdx], ev);
+    } else {
+      logicalKills.push(ev);
+    }
+  }
+
+  return [...nonKillEvents, ...logicalKills].sort((a, b) => a.timestampSec - b.timestampSec);
+}
+
 function countUniqueVisualKills(evList: DetectedEvent[]): {
   uniqueKills: number;
   effectiveKills: number;
 } {
   const visual = evList.filter((e) => e.source !== 'audio');
   const killEvents = visual.filter((e) => KILL_CATEGORIES.has(e.category));
-  let uniqueKills = 0;
-  let lastKillT = -999;
-  for (const ke of killEvents) {
-    if (ke.timestampSec - lastKillT >= 1.4) {
-      uniqueKills++;
-      lastKillT = ke.timestampSec;
-    }
-  }
-  const maxStreakFromLabel = Math.max(0, ...visual.map((e) => e.streakCount ?? 0));
+  // Events are already deduplicated by fuseAndDeduplicateEvents, so each logical kill counts as 1
+  const uniqueKills = killEvents.length;
+  // Trust explicit game-streak medal labels as a minimum floor (DOUBLE=2, TRIPLE=3, QUAD=4, ACE=5)
+  const maxStreakFromLabel = Math.max(0, ...visual.map((e) => getEventStreakFloor(e)));
   return {
     uniqueKills,
     effectiveKills: Math.max(uniqueKills, maxStreakFromLabel),
@@ -325,11 +528,13 @@ function countUniqueVisualKills(evList: DetectedEvent[]): {
 
 /**
  * Round-scoped multi-kill & Ace clustering for Critical Ops Ranked Defuse & TDM:
- * - Tracks kills per round (resets whenever a "round_win" event occurs or gap > 45s between kills).
+ * - First fuses/deduplicates Medal OCR + Kill-Feed OCR hits within 3.2s into 1 logical kill.
+ * - Tracks kills per round (resets after round_win + 4.5s grace window, or gap > 45s between kills).
+ * - Trailing kill/medal events within [t_win, t_win + 4.5s] attach to the ending round's clip
+ *   instead of starting a duplicate post-round clip.
  * - Keeps standard mergeWindowSec (6.0s) for isolated 1K/2K kills.
- * - If a round accumulates >= 3 local-player kills OR has a 1vX clutch, expands merge window
- *   up to 32s within that round so a 25-second 5K Ace or slow 1v3 clutch merges into ONE continuous clip.
- * - Forces a hard clip boundary immediately after every "round_win" event so consecutive rounds never merge.
+ * - If a round accumulates >= 3 logical kills OR has a 1vX clutch, expands merge window
+ *   up to 32s within that round so a 25-second 5K Ace or slow 1v3 clutch merges into ONE clip.
  * - When `createAudioOnlyClips` is false (default), audio peaks NEVER create standalone clips;
  *   they only attach to and boost confidence of overlapping visual clips (±3.0s).
  */
@@ -349,20 +554,43 @@ export function clusterEventsIntoClips(
   const allowAudioOnly = Boolean(options.createAudioOnlyClips);
 
   const audioEvents = events.filter((e) => e.source === 'audio');
-  const clusterInput = allowAudioOnly
+  const rawVisualInput = allowAudioOnly
     ? events
     : events.filter((e) => e.source !== 'audio');
 
-  if (clusterInput.length === 0) return [];
+  if (rawVisualInput.length === 0) return [];
 
-  const sorted = [...clusterInput].sort((a, b) => a.timestampSec - b.timestampSec);
+  // Step 0: Fuse & deduplicate Medal OCR + Kill-Feed OCR kills within 3.2s before counting/clustering
+  const sorted = fuseAndDeduplicateEvents(rawVisualInput);
 
-  // Step 1: Partition chronological events into rounds (reset on round_win or > 45s gap between kills)
+  // Step 1: Partition chronological events into rounds.
+  // When round_win fires at t_win, keep accepting trailing events in [t_win, t_win + 4.5s]
+  // into the ending round; only start a new round strictly after t_win + 4.5s.
+  const POST_ROUND_WIN_GRACE_SEC = 4.5;
   const rounds: DetectedEvent[][] = [];
   let roundBuf: DetectedEvent[] = [];
   let lastKillInRoundSec = -999;
+  let activeRoundWinSec: number | null = null;
 
   for (const ev of sorted) {
+    if (activeRoundWinSec !== null) {
+      if (
+        ev.category !== 'round_win' &&
+        ev.timestampSec <= activeRoundWinSec + POST_ROUND_WIN_GRACE_SEC
+      ) {
+        // Attach lingering post-round-win kill/medal events to the ending round
+        roundBuf.push(ev);
+        continue;
+      }
+      // Strictly past t_win + 4.5s (or a new round_win): close the ending round
+      if (roundBuf.length > 0) {
+        rounds.push(roundBuf);
+      }
+      roundBuf = [];
+      lastKillInRoundSec = -999;
+      activeRoundWinSec = null;
+    }
+
     const isVisualKill = ev.source !== 'audio' && KILL_CATEGORIES.has(ev.category);
     if (isVisualKill) {
       if (
@@ -380,9 +608,7 @@ export function clusterEventsIntoClips(
     roundBuf.push(ev);
 
     if (ev.category === 'round_win') {
-      rounds.push(roundBuf);
-      roundBuf = [];
-      lastKillInRoundSec = -999;
+      activeRoundWinSec = ev.timestampSec;
     }
   }
   if (roundBuf.length > 0) rounds.push(roundBuf);
@@ -399,16 +625,34 @@ export function clusterEventsIntoClips(
   ): BuiltCluster[] => {
     const out: BuiltCluster[] = [];
     let current: DetectedEvent[] = [];
+    let currentRoundWinSec: number | null = null;
 
     for (let i = 0; i < list.length; i++) {
       const next = list[i];
 
       if (current.length === 0) {
         current = [next];
-        if (next.category === 'round_win') {
-          out.push({ events: current, isRoundScopedMerge: false });
-          current = [];
+        currentRoundWinSec = next.category === 'round_win' ? next.timestampSec : null;
+        continue;
+      }
+
+      // If this cluster already captured round_win at t_win, attach any trailing events
+      // within [t_win, t_win + 4.5s] so they never spawn a duplicate clip after the round ends.
+      if (currentRoundWinSec !== null) {
+        if (
+          next.category !== 'round_win' &&
+          next.timestampSec <= currentRoundWinSec + POST_ROUND_WIN_GRACE_SEC
+        ) {
+          current.push(next);
+          continue;
         }
+        const { effectiveKills: kCount } = countUniqueVisualKills(current);
+        out.push({
+          events: current,
+          isRoundScopedMerge: markRoundScoped && kCount >= 3,
+        });
+        current = [next];
+        currentRoundWinSec = next.category === 'round_win' ? next.timestampSec : null;
         continue;
       }
 
@@ -429,12 +673,7 @@ export function clusterEventsIntoClips(
       if (next.timestampSec - prev.timestampSec <= effectiveWindow) {
         current.push(next);
         if (next.category === 'round_win') {
-          const { effectiveKills: kCount } = countUniqueVisualKills(current);
-          out.push({
-            events: current,
-            isRoundScopedMerge: markRoundScoped && kCount >= 3,
-          });
-          current = [];
+          currentRoundWinSec = next.timestampSec;
         }
       } else {
         const { effectiveKills: kCount } = countUniqueVisualKills(current);
@@ -442,12 +681,8 @@ export function clusterEventsIntoClips(
           events: current,
           isRoundScopedMerge: markRoundScoped && kCount >= 3,
         });
-        if (next.category === 'round_win') {
-          out.push({ events: [next], isRoundScopedMerge: false });
-          current = [];
-        } else {
-          current = [next];
-        }
+        current = [next];
+        currentRoundWinSec = next.category === 'round_win' ? next.timestampSec : null;
       }
     }
     if (current.length > 0) {
@@ -461,8 +696,8 @@ export function clusterEventsIntoClips(
   };
 
   // Step 2: Within each round, keep standard mergeWindowSec (6.0s) for isolated 1K/2K kills,
-  // but if a round accumulates >= 3 local kills OR has a 1vX clutch, expand merge window up to 32.0s.
-  // Hard boundary after every round_win is guaranteed by Step 1 partitioning & clusterWithWindow.
+  // but if a round accumulates >= 3 logical kills OR has a 1vX clutch, expand merge window up to 32.0s.
+  // Round boundaries are enforced strictly after t_win + 4.5s by Step 1 partitioning & clusterWithWindow.
   const clusters: BuiltCluster[] = [];
 
   for (const roundEvents of rounds) {

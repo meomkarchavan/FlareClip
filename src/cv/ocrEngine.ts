@@ -669,6 +669,149 @@ function findBestAliasInLine(
   return { similarity: bestSim, posRatio: bestCenterRatio };
 }
 
+export function computeTokenSimilarity(a: string, b: string): number {
+  const na = normalizeOcrToken(a);
+  const nb = normalizeOcrToken(b);
+  if (!na && !nb) return 1;
+  if (!na || !nb) return 0;
+  const dist = levenshtein(na, nb);
+  return 1 - dist / Math.max(na.length, nb.length);
+}
+
+const WEAPON_NOISE_TOKENS = new Set([
+  'hs',
+  'head',
+  'headshot',
+  'ak',
+  'ak47',
+  'm4',
+  'awp',
+  'uratio',
+  'deagle',
+  'p250',
+  'xd45',
+  'hk417',
+  'sa58',
+  'sg551',
+  'aug',
+  'mp5',
+  'mp7',
+  'p90',
+  'vector',
+  'super90',
+  'fp6',
+  'trg22',
+  'm14',
+  'mr96',
+  'gsr',
+  'dual',
+  'knife',
+  'balisong',
+  'karambit',
+  'remix',
+  'kukri',
+  'he',
+  'frag',
+  'flash',
+  'smoke',
+]);
+
+/**
+ * Extracts the victim name from the right side of a Critical Ops kill-feed row
+ * (e.g. "LocalPlayer [AK47] EnemyName" -> "EnemyName").
+ */
+export function extractKillFeedVictimName(rawLine: string, killerAlias: string): string {
+  const tokens = rawLine
+    .trim()
+    .split(/\s+/)
+    .map((t) => t.replace(/^[^a-zA-Z0-9_.-]+|[^a-zA-Z0-9_.-]+$/g, ''))
+    .filter((t) => normalizeOcrToken(t).length >= 2);
+
+  if (tokens.length === 0) return '';
+
+  let startIdx = 0;
+  if (killerAlias.trim().length >= 2) {
+    while (
+      startIdx < tokens.length - 1 &&
+      computeTokenSimilarity(tokens[startIdx], killerAlias) >= 0.6
+    ) {
+      startIdx++;
+    }
+  }
+
+  const remaining = tokens.slice(startIdx);
+  if (remaining.length === 0) return '';
+
+  const nonWeapon = remaining.filter((t) => !WEAPON_NOISE_TOKENS.has(normalizeOcrToken(t)));
+  if (nonWeapon.length > 0) {
+    return nonWeapon[nonWeapon.length - 1];
+  }
+  return remaining[remaining.length - 1];
+}
+
+export interface KillFeedCooldownState {
+  lastKillTimestampSec: number;
+  lastVictimName: string;
+  recentKills: Array<{ timestampSec: number; victimName: string }>;
+  lastDeathTimestampSec: number;
+}
+
+export function createKillFeedCooldownState(): KillFeedCooldownState {
+  return {
+    lastKillTimestampSec: -999,
+    lastVictimName: '',
+    recentKills: [],
+    lastDeathTimestampSec: -999,
+  };
+}
+
+/**
+ * Victim-aware Kill-Feed cooldown guard against OCR typos double-firing the same row:
+ * - Tracks the last kill timestamp and victim name.
+ * - Within 3.8s of the previous kill-feed hit, only emits a second kill if the new victim name
+ *   has Levenshtein similarity < 0.55 to the previous victim name (and active lingering rows within 4.8s).
+ * - Deaths enforce a 4.0s cooldown.
+ */
+export function shouldEmitKillFeedLine(
+  state: KillFeedCooldownState,
+  timestampSec: number,
+  category: EventCategory,
+  victimName: string
+): boolean {
+  if (category === 'death') {
+    if (timestampSec - state.lastDeathTimestampSec < 4.0) return false;
+    state.lastDeathTimestampSec = timestampSec;
+    return true;
+  }
+
+  state.recentKills = state.recentKills.filter((k) => timestampSec - k.timestampSec < 4.8);
+
+  const normVictim = normalizeOcrToken(victimName);
+
+  if (timestampSec - state.lastKillTimestampSec < 3.8) {
+    if (normVictim.length < 2) {
+      return false;
+    }
+    if (computeTokenSimilarity(victimName, state.lastVictimName) >= 0.55) {
+      return false;
+    }
+  }
+
+  // Also suppress re-reading an earlier row that is still lingering on screen (< 4.8s)
+  if (normVictim.length >= 2) {
+    for (const prev of state.recentKills) {
+      if (computeTokenSimilarity(victimName, prev.victimName) >= 0.55) {
+        return false;
+      }
+    }
+  }
+
+  state.lastKillTimestampSec = timestampSec;
+  state.lastVictimName = victimName;
+  state.recentKills.push({ timestampSec, victimName });
+  return true;
+}
+
 /**
  * Pass 1: Runs local Tesseract.js OCR on the Kill-Feed ROI and checks whether any of the
  * user's in-game aliases appear on the left side (Killer -> Kill/Headshot)
@@ -724,17 +867,21 @@ export async function runKillFeedOcrOnFrame(
 
     const side: 'left' | 'right' = bestPos <= 0.52 ? 'left' : 'right';
     let category: EventCategory | null = null;
+    let victimName: string | undefined;
     if (side === 'left') {
       const hasHsToken = /\b(hs|head|headshot)\b/i.test(line);
       category = hasHsToken ? 'headshot' : 'kill';
+      victimName = extractKillFeedVictimName(line, bestAlias);
     } else if (detectDeaths) {
       category = 'death';
+      victimName = bestAlias;
     }
 
     return {
       rawText: line,
       side,
       matchedAlias: bestAlias,
+      victimName,
       similarity: bestSim,
       category,
     };

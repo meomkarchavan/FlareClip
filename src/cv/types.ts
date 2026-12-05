@@ -140,6 +140,7 @@ export interface OcrLineMatch {
   rawText: string;
   side: 'left' | 'right' | 'none';
   matchedAlias: string;
+  victimName?: string;
   similarity: number;
   category: EventCategory | null;
 }

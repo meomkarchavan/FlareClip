@@ -62,6 +62,7 @@ import {
 } from '../cv/audioAnalyzer';
 import {
   bannerKeywordToDisplayTag,
+  createKillFeedCooldownState,
   inspectAlivePlayerHudGuard,
   inspectBannerActivity,
   inspectKillFeedActivity,
@@ -69,6 +70,7 @@ import {
   runBannerOcrOnFrame,
   runKillFeedOcrOnFrame,
   runMedalLabelOcrOnFrame,
+  shouldEmitKillFeedLine,
 } from '../cv/ocrEngine';
 import {
   buildCalibrationPack,
@@ -1103,7 +1105,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
     );
 
     const foundEvents: DetectedEvent[] = [];
-    const lastOcrHitByKey: Record<string, number> = {};
+    const killFeedCooldown = createKillFeedCooldownState();
     const lastMedalHitByTag: Record<string, number> = {};
     let lastBannerHitSec = -999;
     let eventSeq = 0;
@@ -1231,13 +1233,20 @@ export const StudioView: React.FC<StudioViewProps> = ({
                   const clutchContext = readAlivePipsOnce();
                   if (clutchContext) clutchEventsFound++;
 
-                  // Fuse with any Kill-Feed kill/headshot event within 2.5s
-                  const nearbyKfIdx = foundEvents.findIndex(
-                    (ev) =>
+                  // Fuse with any unpaired Kill-Feed kill/headshot event within 3.2s
+                  let nearbyKfIdx = -1;
+                  for (let k = foundEvents.length - 1; k >= 0; k--) {
+                    const ev = foundEvents[k];
+                    if (
                       ev.source === 'ocr' &&
                       ev.category !== 'death' &&
-                      Math.abs(ev.timestampSec - t) <= 2.5
-                  );
+                      !ev.fusedSources?.includes('medal_ocr') &&
+                      Math.abs(ev.timestampSec - t) <= 3.2
+                    ) {
+                      nearbyKfIdx = k;
+                      break;
+                    }
+                  }
 
                   if (nearbyKfIdx >= 0) {
                     const baseEv = foundEvents[nearbyKfIdx];
@@ -1334,11 +1343,14 @@ export const StudioView: React.FC<StudioViewProps> = ({
 
             for (const line of ocrRes.lines) {
               if (!line.category) continue;
-              const dedupeKey = `${line.category}:${line.rawText.slice(0, 16).toLowerCase()}`;
-              const prev = lastOcrHitByKey[dedupeKey] ?? -999;
-              if (t - prev >= 4.0) {
-                lastOcrHitByKey[dedupeKey] = t;
-
+              if (
+                shouldEmitKillFeedLine(
+                  killFeedCooldown,
+                  t,
+                  line.category,
+                  line.victimName ?? ''
+                )
+              ) {
                 let clutchContext: string | undefined;
                 if (line.category === 'kill' || line.category === 'headshot') {
                   clutchContext = readAlivePipsOnce();
@@ -1346,11 +1358,18 @@ export const StudioView: React.FC<StudioViewProps> = ({
                 }
 
                 if (line.category === 'kill' || line.category === 'headshot') {
-                  const nearbyMedalIdx = foundEvents.findIndex(
-                    (ev) =>
+                  let nearbyMedalIdx = -1;
+                  for (let m = foundEvents.length - 1; m >= 0; m--) {
+                    const ev = foundEvents[m];
+                    if (
                       ev.source === 'medal_ocr' &&
-                      Math.abs(ev.timestampSec - t) <= 2.5
-                  );
+                      !ev.fusedSources?.includes('killfeed') &&
+                      Math.abs(ev.timestampSec - t) <= 3.2
+                    ) {
+                      nearbyMedalIdx = m;
+                      break;
+                    }
+                  }
                   if (nearbyMedalIdx >= 0) {
                     const baseEv = foundEvents[nearbyMedalIdx];
                     const mergedClutch = baseEv.clutchContext ?? clutchContext;
@@ -2835,7 +2854,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
                     <span className={ocrConfig.enabled ? 'text-sky-400' : 'text-zinc-500'}>
                       {ocrConfig.enabled ? ocrConfig.playerName || 'Set IGN' : 'Off'}
                     </span>
-                    <span className="text-zinc-500">±2.5s</span>
+                    <span className="text-zinc-500">±3.2s</span>
                   </div>
                 </button>
 

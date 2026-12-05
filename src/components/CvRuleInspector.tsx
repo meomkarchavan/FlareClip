@@ -684,9 +684,8 @@ export const CvRuleInspector: React.FC<CvRuleInspectorProps> = ({
         </div>
 
         <p className="text-[11px] leading-relaxed text-zinc-400">
-          Samples the 5+5 top scoreboard bars (HSV S&gt;0.30, V&gt;0.43) in 0.05ms per kill. When
-          1v2–1v5 is detected or a round hits 3K–5K, clip merge auto-expands up to 32s within the
-          round.
+          Samples the 5 left (your team) + 5 right (enemy) top scoreboard bars (HSV S&gt;0.24,
+          V&gt;0.36) in 0.05ms per kill. Tags 1vX clutch only when your team is 1v2–1v5.
         </p>
 
         {/* Live 5v5 Pip Indicator */}
