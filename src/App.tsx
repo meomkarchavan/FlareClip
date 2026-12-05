@@ -6,8 +6,7 @@ import { StudioView } from './components/StudioView';
 export default function App() {
   const [activeView, setActiveView] = useState<AppView>('home');
   const [studioLaunchConfig, setStudioLaunchConfig] = useState<{
-    reelId?: string;
-    presetId?: string;
+    initialFile?: File | null;
     triggerUpload?: boolean;
     key: number;
   }>({ key: 0 });
@@ -25,15 +24,10 @@ export default function App() {
     }
   };
 
-  const handleOpenStudio = (options?: {
-    reelId?: string;
-    presetId?: string;
-    triggerUpload?: boolean;
-  }) => {
+  const handleOpenStudio = (options?: { initialFile?: File; triggerUpload?: boolean }) => {
     setStudioLaunchConfig((prev) => ({
-      reelId: options?.reelId,
-      presetId: options?.presetId,
-      triggerUpload: options?.triggerUpload,
+      initialFile: options?.initialFile ?? null,
+      triggerUpload: options?.triggerUpload ?? false,
       key: prev.key + 1,
     }));
     setActiveView('studio');
@@ -62,8 +56,10 @@ export default function App() {
         ) : (
           <StudioView
             key={studioLaunchConfig.key}
-            initialReelId={studioLaunchConfig.reelId}
-            initialPresetId={studioLaunchConfig.presetId}
+            initialFile={studioLaunchConfig.initialFile}
+            onConsumeInitialFile={() =>
+              setStudioLaunchConfig((prev) => ({ ...prev, initialFile: null }))
+            }
             autoTriggerUpload={studioLaunchConfig.triggerUpload}
             onConsumeAutoUpload={() =>
               setStudioLaunchConfig((prev) => ({ ...prev, triggerUpload: false }))

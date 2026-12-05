@@ -1,4 +1,4 @@
-import { AudioAnalysisResult, AudioPeakEvent, DemoReel } from './types';
+import { AudioAnalysisResult, AudioPeakEvent } from './types';
 
 /**
  * Decodes an uploaded local video File's audio track in the browser using Web Audio API
@@ -108,7 +108,7 @@ export function buildEmptyAudioResult(
   durationSec: number,
   bucketSec = 0.25
 ): AudioAnalysisResult {
-  const count = Math.max(1, Math.ceil(durationSec / bucketSec));
+  const count = Math.max(1, Math.ceil(Math.max(1, durationSec) / bucketSec));
   return {
     hasAudio: false,
     durationSec,
@@ -120,53 +120,8 @@ export function buildEmptyAudioResult(
 }
 
 /**
- * Generates a realistic synthetic action-energy waveform for built-in demo reels
- * so the audio peak detector and timeline waveform work seamlessly in Demo mode.
- */
-export function buildDemoAudioResult(reel: DemoReel): AudioAnalysisResult {
-  const bucketSec = 0.25;
-  const numBuckets = Math.max(1, Math.ceil(reel.durationSec / bucketSec));
-  const energyCurve: number[] = [];
-  let sum = 0;
-
-  for (let b = 0; b < numBuckets; b++) {
-    const t = b * bucketSec;
-    let energy = 0.14 + Math.abs(Math.sin(t * 2.3)) * 0.09 + Math.abs(Math.cos(t * 5.1)) * 0.05;
-
-    for (const m of reel.moments) {
-      const dist = Math.abs(t - (m.timeSec + 0.15));
-      if (dist < 1.0) {
-        const boost = (1 - dist) * (m.category === 'death' ? 0.55 : 0.72);
-        energy = Math.min(1, energy + boost);
-      }
-    }
-
-    const val = Number(energy.toFixed(3));
-    energyCurve.push(val);
-    sum += val;
-  }
-
-  const meanEnergy = sum / numBuckets;
-  let varSum = 0;
-  for (let b = 0; b < numBuckets; b++) {
-    const d = energyCurve[b] - meanEnergy;
-    varSum += d * d;
-  }
-
-  return {
-    hasAudio: true,
-    durationSec: reel.durationSec,
-    bucketSec,
-    energyCurve,
-    meanEnergy,
-    stdEnergy: Math.sqrt(varSum / numBuckets),
-  };
-}
-
-/**
  * Extracts distinct audio action peaks from an AudioAnalysisResult using an
  * adaptive z-score threshold (`mean + sensitivity * stdDev`) and cooldown deduplication.
- * Lower `sensitivity` (e.g., 0.8) catches more fights; higher (e.g., 2.2) keeps only loudest spikes.
  */
 export function detectAudioPeaks(
   analysis: AudioAnalysisResult,

@@ -94,6 +94,7 @@ export interface MedalLabelGateResult {
   changed: boolean;
   shouldRunOcr: boolean;
   whiteRatio: number;
+  transitions: number;
   changeRatio: number;
   signature: Uint8Array;
 }
@@ -279,6 +280,7 @@ export function inspectKillFeedActivity(
 /**
  * <0.1ms Pass 1 pre-OCR gate for Critical Ops medalLabelRoi (480p-safe lum > 180):
  * - Bright white pixels (lum > 180) between 1.0% and 40% of the box
+ * - Horizontal ink transitions >= 14
  * - Frame-to-frame binary diff > 2.0% so the same medal isn't re-OCR'd twice
  */
 export function inspectMedalLabelActivity(
@@ -303,6 +305,7 @@ export function inspectMedalLabelActivity(
       changed: false,
       shouldRunOcr: false,
       whiteRatio: 0,
+      transitions: 0,
       changeRatio: 0,
       signature,
     };
@@ -318,16 +321,24 @@ export function inspectMedalLabelActivity(
   const count = gw * gh;
 
   let whitePixels = 0;
-  for (let i = 0; i < count; i++) {
-    const idx = i * 4;
-    const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
-    const bit = lum > 180 ? 1 : 0;
-    signature[i] = bit;
-    if (bit) whitePixels++;
+  let transitions = 0;
+  for (let y = 0; y < gh; y++) {
+    const row = y * gw;
+    let prevBit = 0;
+    for (let x = 0; x < gw; x++) {
+      const i = row + x;
+      const idx = i * 4;
+      const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+      const bit = lum > 180 ? 1 : 0;
+      signature[i] = bit;
+      if (bit) whitePixels++;
+      if (x > 0 && bit !== prevBit) transitions++;
+      prevBit = bit;
+    }
   }
 
   const whiteRatio = whitePixels / count;
-  const hasWhiteText = whiteRatio >= 0.01 && whiteRatio <= 0.4;
+  const hasWhiteText = whiteRatio >= 0.01 && whiteRatio <= 0.4 && transitions >= 14;
 
   let diffBits = 0;
   if (prevSignature && prevSignature.length === signature.length) {
@@ -346,6 +357,7 @@ export function inspectMedalLabelActivity(
     changed,
     shouldRunOcr: hasWhiteText && changed,
     whiteRatio,
+    transitions,
     changeRatio,
     signature,
   };
@@ -414,7 +426,7 @@ export function inspectBannerActivity(
   }
 
   const whiteRatio = whitePixels / count;
-  const hasBannerContrast = whiteRatio >= 0.012 && whiteRatio <= 0.3 && transitions >= 16;
+  const hasBannerContrast = whiteRatio >= 0.01 && whiteRatio <= 0.4 && transitions >= 14;
 
   let diffBits = 0;
   if (prevSignature && prevSignature.length === signature.length) {
@@ -750,11 +762,12 @@ export async function runMedalLabelOcrOnFrame(
   bypassGate = false,
   precomputedGate?: MedalLabelGateResult,
   enforceSpectatorGuard = true,
-  precomputedAliveGuard?: AlivePlayerHudGuardResult
+  precomputedAliveGuard?: AlivePlayerHudGuardResult,
+  topRightHpRoi: NormalizedRect = TOP_RIGHT_ALIVE_HUD_ROI
 ): Promise<MedalLabelFrameResult> {
   const t0 = performance.now();
 
-  const aliveGuard = precomputedAliveGuard ?? inspectAlivePlayerHudGuard(source);
+  const aliveGuard = precomputedAliveGuard ?? inspectAlivePlayerHudGuard(source, topRightHpRoi);
   if (enforceSpectatorGuard && !aliveGuard.isAlive) {
     return {
       rawText: '',
@@ -764,6 +777,7 @@ export async function runMedalLabelOcrOnFrame(
       displayTag: null,
       similarity: 0,
       whiteRatio: 0,
+      transitions: 0,
       changeRatio: 0,
       gatePassed: false,
       skippedBySpectatorGuard: true,
@@ -784,6 +798,7 @@ export async function runMedalLabelOcrOnFrame(
       displayTag: null,
       similarity: 0,
       whiteRatio: gate.whiteRatio,
+      transitions: gate.transitions,
       changeRatio: gate.changeRatio,
       gatePassed: false,
       skippedBySpectatorGuard: false,
@@ -809,6 +824,7 @@ export async function runMedalLabelOcrOnFrame(
       displayTag: null,
       similarity: 0,
       whiteRatio: gate.whiteRatio,
+      transitions: gate.transitions,
       changeRatio: gate.changeRatio,
       gatePassed: gate.hasWhiteText,
       skippedBySpectatorGuard: false,
@@ -828,6 +844,7 @@ export async function runMedalLabelOcrOnFrame(
       displayTag: null,
       similarity: 0,
       whiteRatio: gate.whiteRatio,
+      transitions: gate.transitions,
       changeRatio: gate.changeRatio,
       gatePassed: gate.hasWhiteText,
       skippedBySpectatorGuard: false,
@@ -882,6 +899,7 @@ export async function runMedalLabelOcrOnFrame(
     streakCount: bestSpec?.streakCount,
     similarity: bestSim,
     whiteRatio: gate.whiteRatio,
+    transitions: gate.transitions,
     changeRatio: gate.changeRatio,
     gatePassed: gate.hasWhiteText,
     skippedBySpectatorGuard: false,

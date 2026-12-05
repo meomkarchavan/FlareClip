@@ -8,55 +8,55 @@ interface UsageGuideSectionProps {
 const GUIDE_STEPS = [
   {
     num: '01',
-    title: 'Pick your game preset and load a local recording',
+    title: 'Drop your Critical Ops recording into CV Studio',
     detail:
-      'Open Studio, choose a built-in preset (Critical Ops, VALORANT, CS2, Apex Legends, Warzone, Fortnite, or Rocket League), and click Upload MP4/WebM. FlareClip decodes your audio track immediately inside the browser — nothing is uploaded.',
+      'Load any local .mp4, .webm, or .mov Critical Ops match (480p–4K, including 3–4hr+ streams). Videos play directly from disk via browser object URLs with zero cloud uploads.',
   },
   {
     num: '02',
-    title: 'Enter your In-Game Username & draw the Kill-Feed box (Primary)',
+    title: 'Verify HUD alignment on a kill frame with 1-click Inspect',
     detail:
-      'In the Detector tab, type your in-game name (or comma-separated aliases), click Draw Kill-Feed Box around the kill feed, and click Test OCR Frame. Local Tesseract.js isolates bright HUD text so kills (name on left) and deaths (name on right) work at any resolution.',
+      'Pause on a kill or round-win frame and drag the colored HUD Guides (Medal Label, Kill-Feed, Round Banner, Alive HP Guard, and Alive Pips) if your screen is stretched or notched. Click Inspect Current Frame to verify all 5 layers instantly.',
   },
   {
     num: '03',
-    title: 'Tune Web Audio Action Peaks & Masked Edge Medals',
+    title: 'Enter your In-Game Username for Kill-Feed fusion & Deaths',
     detail:
-      'Audio Action Peaks automatically spotlight gunfights and kill chimes on your timeline waveform. For Critical Ops, pick any of the 8 bundled Renewed Medals (or crop a medal from your video) using Pentagon-Masked Sobel Edge matching that ignores moving 3D map backgrounds.',
+      'Pass 1 Medal-Label OCR already detects your local kills, headshots, wallbangs, and multi-kills automatically. Adding your Critical Ops IGN (or comma-separated aliases) enables Kill-Feed fusion (±2.5s) and optional Death clips.',
   },
   {
     num: '04',
-    title: 'Scan the full video to fuse signals and cluster multi-kills',
+    title: 'Scan the full match or a time range at 1.2s intervals',
     detail:
-      'Click Scan Video. FlareClip combines Kill-Feed OCR, Web Audio spikes, and Masked Edge medals into structured candidate moments, pads pre-roll/post-roll footage, and merges rapid kills into Double, Triple, 4K, or Ace clips.',
+      'Click Scan Video. FlareClip skips spectator/menu frames via the 0.05ms Alive Guard, groups 3K+ rounds and 1vX Defuse clutches up to 32s, and enforces clean clip boundaries after every round win.',
   },
   {
     num: '05',
-    title: 'Reframe for 9:16 vertical, build a montage, and export',
+    title: 'Reframe to 9:16 Split Cam, build a montage, and export',
     detail:
-      'Select any detected clip to adjust Trim Start/End and captions, switch between 16:9 Landscape, 9:16 Center, or 9:16 Split Cam, queue favorites in Montage, and download a playable .webm video or .json manifest.',
+      'Filter by Kills, Headshots, Deaths, or Victory, trim In/Out points, switch between 16:9 Landscape, 9:16 Center, or 9:16 Split Cam, and export playable .webm clips or CandidateMoment JSON manifests.',
   },
 ];
 
 const RESOURCE_ROWS = [
   {
-    stage: 'Idle / Live Preview (Masked Edge CV)',
-    cpu: '5–10% (1 core)',
-    ram: '65–115 MB',
+    stage: 'Idle / Live Preview + 0.05ms Alive Pips',
+    cpu: '4–8% (1 core)',
+    ram: '60–110 MB',
     gpu: '5–8% decode',
     network: '0 KB (local)',
   },
   {
-    stage: 'Web Audio Waveform & Peak Pass',
+    stage: 'Web Audio Waveform & Peak Boost (≤220 MB)',
     cpu: '15–25% (< 1s)',
     ram: '40–90 MB',
     gpu: 'None',
     network: '0 KB (local)',
   },
   {
-    stage: 'Kill-Feed OCR Scan (Tesseract.js WASM)',
+    stage: '480p-Safe OCR Scan (Tesseract.js WASM)',
     cpu: '35–55% (1 core)',
-    ram: '180–260 MB',
+    ram: '170–240 MB',
     gpu: '10–15% decode',
     network: '~15 MB 1× cache',
   },
@@ -74,13 +74,19 @@ export const UsageGuideSection: React.FC<UsageGuideSectionProps> = ({
   onLaunchStudio,
 }) => {
   return (
-    <div className={compact ? 'space-y-8' : 'mx-auto max-w-[1380px] border-t border-white/[0.08] px-6 py-16'}>
+    <div
+      className={
+        compact
+          ? 'space-y-8'
+          : 'mx-auto max-w-[1380px] border-t border-white/[0.08] px-6 py-16'
+      }
+    >
       {/* Header */}
       <div className="flex flex-col justify-between gap-4 md:flex-row md:items-end">
         <div className="max-w-2xl">
           <p className="text-sm font-medium text-[#FF5420]">User guide &amp; system footprint</p>
           <h2 className="mt-2 font-display text-2xl font-bold tracking-tight text-white sm:text-3xl [text-wrap:balance]">
-            How to calibrate icon detection and what resources it uses
+            How Critical Ops detection works and what resources it uses
           </h2>
         </div>
 
@@ -98,9 +104,7 @@ export const UsageGuideSection: React.FC<UsageGuideSectionProps> = ({
       {/* Step-by-Step Guide */}
       <div className={`mt-8 grid grid-cols-1 gap-8 ${compact ? '' : 'lg:grid-cols-12'}`}>
         <div className={compact ? '' : 'lg:col-span-6'}>
-          <h3 className="text-sm font-semibold text-zinc-200">
-            Step-by-step workflow
-          </h3>
+          <h3 className="text-sm font-semibold text-zinc-200">Step-by-step workflow</h3>
           <ol className="mt-4 divide-y divide-white/[0.08] border-y border-white/[0.08]">
             {GUIDE_STEPS.map((step) => (
               <li key={step.num} className="py-4">
@@ -112,9 +116,7 @@ export const UsageGuideSection: React.FC<UsageGuideSectionProps> = ({
                     <h4 className="font-display text-base font-semibold text-white">
                       {step.title}
                     </h4>
-                    <p className="mt-1.5 text-sm leading-relaxed text-zinc-400">
-                      {step.detail}
-                    </p>
+                    <p className="mt-1.5 text-sm leading-relaxed text-zinc-400">{step.detail}</p>
                   </div>
                 </div>
               </li>
@@ -129,9 +131,9 @@ export const UsageGuideSection: React.FC<UsageGuideSectionProps> = ({
               Local resource usage (CPU, RAM, GPU, Network)
             </h3>
             <p className="mt-2 text-sm leading-relaxed text-zinc-400">
-              Because FlareClip downsamples HUD regions to a 480p working buffer and runs
-              coarse-to-fine ZNCC template matching instead of loading gigabyte AI weights,
-              it runs smoothly on laptops and mid-range phones with zero cloud uploads.
+              FlareClip runs lightweight change-gated pixel checks (&lt;0.1ms) before calling local
+              Tesseract.js WASM OCR on cropped Critical Ops HUD strips—keeping scans fast on laptops
+              and mobile browsers with zero cloud uploads.
             </p>
 
             <div className="mt-5 overflow-x-auto rounded-xl border border-white/[0.08] bg-[#111115]">
@@ -171,24 +173,23 @@ export const UsageGuideSection: React.FC<UsageGuideSectionProps> = ({
           {/* Practical performance tips */}
           <div className="rounded-xl border border-white/[0.08] bg-[#111115] p-5">
             <h4 className="font-display text-sm font-semibold text-white">
-              Practical tips for fastest scanning &amp; highest accuracy
+              Tips for 480p VODs &amp; 3–4hr+ Ranked streams
             </h4>
             <ul className="mt-3 space-y-2 text-xs leading-relaxed text-zinc-400">
               <li>
-                <span className="font-semibold text-zinc-200">Large 1–4 GB VODs:</span>{' '}
-                Your browser streams local files directly from disk via object URLs, so even a
-                1-hour 1080p recording stays around ~150–250 MB RAM instead of loading the entire
-                file into memory.
+                <span className="font-semibold text-zinc-200">Large 1–4 GB streams:</span> Files
+                over 220 MB automatically skip full-buffer audio decoding and stream straight from
+                disk (~180 MB RAM) using the 0.05ms Alive Guard and pixel-change gates.
               </li>
               <li>
-                <span className="font-semibold text-zinc-200">Mobile games like Critical Ops:</span>{' '}
-                Keep your screen recording in landscape 16:9 and use Grab Frame on your first
-                kill/headshot icon—this locks ZNCC accuracy to your exact HUD scale and opacity.
+                <span className="font-semibold text-zinc-200">Stretched or notched screens:</span>{' '}
+                Drag the colored HUD Guide boxes directly onto your Critical Ops HUD—coordinates
+                auto-save to localStorage for every future recording.
               </li>
               <li>
-                <span className="font-semibold text-zinc-200">Disable unused rules:</span>{' '}
-                Unchecking rules you do not need (such as Death Screen) cuts per-frame CV time
-                proportionally and speeds up full-video scans.
+                <span className="font-semibold text-zinc-200">Clean highlight feeds:</span> Audio
+                peaks stay active for timeline waveforms and confidence boosts, while Audio-Only
+                Clips stay off by default so gunfight noise never floods your clips list.
               </li>
             </ul>
           </div>

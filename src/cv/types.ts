@@ -10,15 +10,6 @@ export interface NormalizedPoint {
   y: number; // 0..1
 }
 
-export interface HsvRange {
-  hMin: number; // 0..360 (can be > hMax for red wrap-around)
-  hMax: number; // 0..360
-  sMin: number; // 0..100
-  sMax: number; // 0..100
-  vMin: number; // 0..100
-  vMax: number; // 0..100
-}
-
 export type EventCategory =
   | 'kill'
   | 'headshot'
@@ -33,10 +24,6 @@ export type EventCategory =
   | 'round_win'
   | 'custom';
 
-export type DetectionMethod = 'edge_masked' | 'template_ncc' | 'hsv_mask' | 'hybrid';
-
-export type MedalRingColor = 'gold' | 'red' | 'silver';
-
 export type MedalLabelTag =
   | 'headshot'
   | 'noscope'
@@ -48,45 +35,6 @@ export type MedalLabelTag =
   | 'ace'
   | 'kill';
 
-export type BuiltinTemplateKey =
-  | 'kill-skull'
-  | 'headshot-crosshair'
-  | 'death-skull'
-  | 'victory-crown'
-  | 'goal-flare';
-
-export interface PresetMedalAsset {
-  id: string;
-  label: string;
-  category: EventCategory;
-  ringColor: MedalRingColor;
-  imageUrl: string;
-}
-
-export interface DetectorRule {
-  id: string;
-  name: string;
-  category: EventCategory;
-  enabled: boolean;
-  roi: NormalizedRect;
-  method: DetectionMethod;
-  hsvRange: HsvRange;
-  hsvMinCoverage: number; // 0..1 fraction of pixels in ROI
-  nccThreshold: number; // 0..1 edge/ZNCC threshold
-  builtinTemplate?: BuiltinTemplateKey;
-  assetImageUrl?: string; // Real PNG medal asset path (e.g. /assets/critical-ops/kill_skull.png)
-  ringColor?: MedalRingColor; // Metallic outer ring family for two-zone color gate
-  medalHeightRatio?: number; // Expected medal height / frame height (default 0.085)
-  customTemplateDataUrl?: string;
-  templateNormW?: number; // Normalized width (0..1) of cropped icon relative to full frame
-  templateNormH?: number; // Normalized height (0..1) of cropped icon relative to full frame
-  multiScale?: boolean; // Defaults to true (0.85x, 1.0x, 1.15x pyramid)
-  calibrated?: boolean; // True once calibrated from real gameplay frame/PNG
-  cooldownSec: number;
-  color: string;
-  description: string;
-}
-
 export interface GamePreset {
   id: string;
   name: string;
@@ -97,64 +45,14 @@ export interface GamePreset {
   mergeWindowSec: number;
   killFeedRoi: NormalizedRect;
   medalLabelRoi: NormalizedRect;
-  medalIconRoi: NormalizedRect;
   roundBannerRoi: NormalizedRect;
   bannerRoi: NormalizedRect; // Alias kept in sync with roundBannerRoi
+  topRightHpRoi: NormalizedRect;
   leftAlivePips: NormalizedPoint[];
   rightAlivePips: NormalizedPoint[];
-  medalAssets?: PresetMedalAsset[];
-  rules: DetectorRule[];
 }
 
-export interface TemplateScaleLevel {
-  scale: number; // 0.85 | 1.0 | 1.15
-  width: number;
-  height: number;
-  normalizedGray: Float32Array;
-  norm: number;
-  edgeVector: Float32Array;
-  edgeNorm: number;
-  gxVector: Float32Array;
-  gyVector: Float32Array;
-  gradNorm: number;
-  mask: Uint8Array;
-  interiorMask: Uint8Array;
-  coreMask: Uint8Array;
-  ringMask: Uint8Array;
-}
-
-export interface CompiledTemplate {
-  key: string;
-  width: number;
-  height: number;
-  normalizedGray: Float32Array;
-  norm: number;
-  scales: TemplateScaleLevel[];
-  source: 'builtin' | 'calibrated';
-  dataUrl: string;
-}
-
-export interface ScaleScoreEntry {
-  scale: number;
-  score: number;
-}
-
-export interface FrameRuleEvaluation {
-  ruleId: string;
-  ruleName: string;
-  category: EventCategory;
-  nccScore: number;
-  matchedScale: number;
-  scaleScores: ScaleScoreEntry[];
-  hsvCoverage: number;
-  triggered: boolean;
-  rejectionReason?: string;
-  roi: NormalizedRect;
-  bestMatchBox?: NormalizedRect;
-  color: string;
-}
-
-export type DetectionSource = 'ocr' | 'medal_ocr' | 'audio' | 'medal' | 'banner';
+export type DetectionSource = 'ocr' | 'medal_ocr' | 'audio' | 'banner';
 
 export type ClipSource = 'killfeed' | 'medal_ocr' | 'banner_ocr' | 'alive_pips' | 'audio';
 
@@ -169,7 +67,7 @@ export interface DetectedEvent {
   nccScore: number;
   hsvCoverage: number;
   detailText?: string;
-  tag?: string; // Structured pill tag e.g. "Headshot", "3K Triple", "Coalition Win", "Death"
+  tag?: string; // Structured pill tag e.g. "Headshot", "Wallbang", "3K Triple", "Coalition Win", "Death"
   medalBadge?: string; // Set when Medal-Label OCR triggers or fuses with a kill
   medalTag?: MedalLabelTag;
   streakCount?: number; // 2, 3, 4, 5 when DOUBLE/TRIPLE/QUADRUPLE/ACE confirmed
@@ -212,7 +110,6 @@ export interface OcrKillFeedConfig {
   roi: NormalizedRect;
   minSimilarity: number;
   detectDeaths: boolean;
-  killAnchoredMedalCheck: boolean; // Pass 2 Kill-Anchored Medal-Label OCR over [t-1.2s, t+1.4s] at 0.35s steps
 }
 
 export interface MedalLabelOcrConfig {
@@ -226,10 +123,11 @@ export interface MedalLabelFrameResult {
   matchedLabel: string | null;
   category: EventCategory | null;
   tag: MedalLabelTag | null;
-  displayTag: string | null; // e.g. "Headshot", "3K Triple", "5K Ace", "No-Scope", "Knife", "Wallbang", "Kill"
+  displayTag: string | null; // e.g. "Headshot", "Wallbang", "3K Triple", "5K Ace", "No-Scope", "Knife", "Kill"
   streakCount?: number;
   similarity: number;
   whiteRatio: number;
+  transitions?: number;
   changeRatio?: number;
   gatePassed: boolean;
   skippedBySpectatorGuard?: boolean;
@@ -262,7 +160,7 @@ export interface BannerOcrConfig {
 export interface BannerFrameResult {
   rawText: string;
   matchedKeyword: string | null;
-  displayTag: string | null; // e.g. "Coalition Win", "Breach Win", "Round Win", "Clutch"
+  displayTag: string | null; // e.g. "Coalition Win", "Breach Win", "Victory"
   category: 'clutch' | 'round_win' | null;
   similarity: number;
   whiteRatio?: number;
@@ -344,50 +242,6 @@ export interface HighlightClip {
   clutchContext?: string;
 }
 
-export interface ScriptedHudMoment {
-  timeSec: number;
-  durationSec: number;
-  category: EventCategory;
-  label: string;
-  medalLabelText?: string; // e.g., "HEADSHOT", "DOUBLE KILL", "TRIPLE KILL", "ACE"
-  leftAlive?: number;
-  rightAlive?: number;
-  weapon?: string;
-  victim?: string;
-}
-
-export interface DemoReel {
-  id: string;
-  title: string;
-  gameId: string;
-  gameName: string;
-  mapName: string;
-  creator: string;
-  durationSec: number;
-  viewsLabel: string;
-  highlightSummary: string;
-  accentHue: number;
-  sceneTheme: 'tactical-sandstone' | 'canyon-sunset' | 'neon-stadium' | 'urban-dusk' | 'moba-sanctum';
-  moments: ScriptedHudMoment[];
-}
-
-export interface SavedRuleCalibration {
-  ruleId: string;
-  enabled: boolean;
-  method: DetectionMethod;
-  roi: NormalizedRect;
-  hsvRange: HsvRange;
-  hsvMinCoverage: number;
-  nccThreshold: number;
-  multiScale: boolean;
-  calibrated: boolean;
-  ringColor?: MedalRingColor;
-  medalHeightRatio?: number;
-  customTemplateDataUrl?: string;
-  templateNormW?: number;
-  templateNormH?: number;
-}
-
 export interface PresetCalibrationPack {
   version: 1;
   presetId: string;
@@ -398,7 +252,7 @@ export interface PresetCalibrationPack {
   medalLabelRoi?: NormalizedRect;
   roundBannerRoi?: NormalizedRect;
   bannerRoi?: NormalizedRect;
+  topRightHpRoi?: NormalizedRect;
   leftAlivePips?: NormalizedPoint[];
   rightAlivePips?: NormalizedPoint[];
-  rules: SavedRuleCalibration[];
 }
