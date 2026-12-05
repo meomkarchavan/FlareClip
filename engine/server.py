@@ -12,9 +12,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse, StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from engine.exporter import (
@@ -176,15 +176,67 @@ def health() -> Dict[str, Any]:
     }
 
 
+_YT_STREAM_CACHE: Dict[str, tuple[str, float]] = {}
+
+
 @app.get("/youtube/stream")
-def youtube_stream(url: str) -> RedirectResponse:
+def youtube_stream(url: str, request: Request) -> Response:
     import subprocess
-    cmd = ["yt-dlp", "-f", "b[ext=mp4]/b[height<=720]/b", "-g", url]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
-    if proc.returncode != 0 or not proc.stdout.strip():
-        raise HTTPException(status_code=400, detail=f"Failed to resolve YouTube stream: {proc.stderr.strip()}")
-    stream_url = proc.stdout.strip().splitlines()[0]
-    return RedirectResponse(url=stream_url)
+    import time
+    import urllib.request
+
+    now = time.time()
+    cached = _YT_STREAM_CACHE.get(url)
+    if cached and (now - cached[1]) < 300:
+        stream_url = cached[0]
+    else:
+        cmd = ["yt-dlp", "-f", "18/bv*[height<=480]/b", "-g", url]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        if proc.returncode != 0 or not proc.stdout.strip():
+            raise HTTPException(
+                status_code=400,
+                detail=f"Failed to resolve YouTube stream: {proc.stderr.strip()}",
+            )
+        stream_url = proc.stdout.strip().splitlines()[0]
+        _YT_STREAM_CACHE[url] = (stream_url, now)
+
+    headers: Dict[str, str] = {"User-Agent": "Mozilla/5.0"}
+    range_header = request.headers.get("range")
+    if range_header:
+        headers["Range"] = range_header
+
+    req = urllib.request.Request(stream_url, headers=headers)
+    try:
+        upstream = urllib.request.urlopen(req, timeout=20)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Upstream stream error: {exc}")
+
+    status_code = getattr(upstream, "status", 200)
+    resp_headers: Dict[str, str] = {
+        "Accept-Ranges": "bytes",
+        "Access-Control-Allow-Origin": "*",
+    }
+    for h in ("Content-Type", "Content-Length", "Content-Range"):
+        val = upstream.headers.get(h)
+        if val:
+            resp_headers[h] = val
+
+    def iter_bytes():
+        try:
+            while True:
+                chunk = upstream.read(256 * 1024)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            upstream.close()
+
+    return StreamingResponse(
+        iter_bytes(),
+        status_code=status_code,
+        headers=resp_headers,
+        media_type=resp_headers.get("Content-Type", "video/mp4"),
+    )
 
 
 UPLOAD_DIR = Path(__file__).resolve().parent / ".uploads"
