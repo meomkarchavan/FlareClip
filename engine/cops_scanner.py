@@ -133,6 +133,149 @@ def prepare_ocr_crop(crop_bgr: np.ndarray, min_height: int = 96) -> np.ndarray:
     )
 
 
+def run_ocr_boxes(img_bgr: np.ndarray, min_height: int = 96) -> List[Dict[str, Any]]:
+    """Run RapidOCR on an upscaled, bordered color BGR crop and return box geometry + text."""
+    if img_bgr.size == 0:
+        return []
+    prepared = prepare_ocr_crop(img_bgr, min_height=min_height)
+    ocr = get_ocr_engine()
+    with _ocr_lock:
+        result, _ = ocr(prepared)
+    if not result:
+        return []
+    boxes: List[Dict[str, Any]] = []
+    for item in result:
+        if len(item) < 2 or not item[1]:
+            continue
+        pts = item[0]
+        xs = [float(p[0]) for p in pts]
+        ys = [float(p[1]) for p in pts]
+        x_min, x_max = min(xs), max(xs)
+        y_min, y_max = min(ys), max(ys)
+        boxes.append(
+            {
+                "x_min": x_min,
+                "x_max": x_max,
+                "x_mid": (x_min + x_max) * 0.5,
+                "y_mid": (y_min + y_max) * 0.5,
+                "text": str(item[1]).strip(),
+            }
+        )
+    return boxes
+
+
+def _fmt_ts(sec: float) -> str:
+    m = int(sec // 60)
+    s = sec - m * 60
+    return f"{m:02d}:{s:04.1f}"
+
+
+def classify_killfeed_rows(
+    boxes: List[Dict[str, Any]],
+    player_aliases: List[str],
+    abs_t: float,
+    detect_deaths: bool = False,
+) -> List[Tuple[str, float, str]]:
+    """Group RapidOCR boxes into horizontal rows and classify Kill vs Death."""
+    if not boxes:
+        return []
+
+    # 1. Group boxes into horizontal rows by y_mid <= 14px
+    sorted_by_y = sorted(boxes, key=lambda b: b["y_mid"])
+    rows: List[List[Dict[str, Any]]] = []
+    for b in sorted_by_y:
+        placed = False
+        for row in rows:
+            row_y = sum(x["y_mid"] for x in row) / len(row)
+            if abs(b["y_mid"] - row_y) <= 14.0:
+                row.append(b)
+                placed = True
+                break
+        if not placed:
+            rows.append([b])
+
+    aliases_up = [a.strip().upper() for a in player_aliases if a.strip()]
+    results: List[Tuple[str, float, str]] = []
+
+    for row in rows:
+        row.sort(key=lambda b: b["x_min"])
+        row_text = " ".join(b["text"] for b in row).strip()
+        row_up = row_text.upper()
+        if not row_text or "ASSIST" in row_up:
+            continue
+
+        row_left = min(b["x_min"] for b in row)
+        row_right = max(b["x_max"] for b in row)
+        row_width = max(1.0, row_right - row_left)
+
+        # Find matching alias
+        matched_box_idx: Optional[int] = None
+        matched_alias = ""
+        for idx, b in enumerate(row):
+            b_up = b["text"].upper()
+            for alias in aliases_up:
+                if alias in b_up:
+                    matched_box_idx = idx
+                    matched_alias = alias
+                    break
+            if matched_box_idx is not None:
+                break
+
+        if aliases_up and matched_box_idx is None:
+            continue
+
+        if not aliases_up:
+            # No alias configured: emit generic kill
+            results.append(("kill", 0.0, row_text))
+            continue
+
+        matched_box = row[matched_box_idx]  # type: ignore[index]
+        match_x_mid = matched_box["x_mid"]
+        rel_x = (match_x_mid - row_left) / row_width
+
+        is_killer: Optional[bool] = None
+        if len(row) >= 2:
+            # Largest horizontal gap between adjacent boxes = weapon icon gap
+            gaps = [
+                (row[i + 1]["x_min"] - row[i]["x_max"], i)
+                for i in range(len(row) - 1)
+            ]
+            max_gap, max_gap_idx = max(gaps, key=lambda g: g[0])
+            if max_gap > 0:
+                is_killer = matched_box_idx <= max_gap_idx
+
+        if is_killer is None:
+            # Single merged box (or no positive gap): use char_ratio
+            m_start = row_up.find(matched_alias)
+            if m_start >= 0:
+                char_ratio = (m_start + len(matched_alias) * 0.5) / max(1, len(row_text))
+                if char_ratio <= 0.45:
+                    is_killer = True
+                elif char_ratio >= 0.55:
+                    is_killer = False
+                else:
+                    continue
+
+        # Sanity check with pixel position: rightmost 42% of row is ALWAYS Death
+        if rel_x >= 0.58:
+            is_killer = False
+
+        if is_killer is None:
+            continue
+
+        kind = "kill" if is_killer else "death"
+        print(
+            f"[EVENT] {_fmt_ts(abs_t)} | killfeed | {kind} | relX={rel_x:.2f} | {row_text}",
+            flush=True,
+        )
+
+        if not is_killer and not detect_deaths:
+            continue
+        results.append((kind, rel_x, row_text))
+
+    return results
+
+
 def run_ocr_text(img_bgr: np.ndarray, min_height: int = 96) -> str:
     """Run RapidOCR on an upscaled, bordered color BGR image crop and return concatenated text."""
     if img_bgr.size == 0:
@@ -477,29 +620,28 @@ def _scan_slice_pass1(
                 kf_crop, prev_kf_sig, lum_thresh=180, min_white_ratio=0.01
             )
             if run_kf:
-                kf_text = run_ocr_text(kf_crop, min_height=180)
-                kf_up = kf_text.upper()
-                if kf_text and "ASSIST" not in kf_up:
-                    is_match = (player_upper in kf_up) if player_upper else (len(kf_up) >= 4)
-                    if is_match:
-                        ev: Dict[str, Any] = {
-                            "id": f"ev-kf-{slice_idx}-{frame_idx}",
-                            "timestampSec": abs_t,
-                            "ruleId": "cops-killfeed-ocr",
-                            "ruleName": "Kill-Feed OCR",
-                            "category": "kill",
-                            "source": "ocr",
-                            "fusedSources": ["killfeed"],
-                            "nccScore": 0.88,
-                            "hsvCoverage": 0.0,
-                            "detailText": kf_text,
-                            "tag": "Kill",
-                            "color": "#38BDF8",
-                        }
-                        if clutch_ctx:
-                            ev["clutchContext"] = clutch_ctx
-                            ev["fusedSources"].append("alive_pips")
-                        events.append(ev)
+                kf_boxes = run_ocr_boxes(kf_crop, min_height=180)
+                aliases = [a.strip() for a in player_name.split(",") if a.strip()]
+                kf_hits = classify_killfeed_rows(kf_boxes, aliases, abs_t, detect_deaths=False)
+                for row_idx, (kind, _rel_x, row_text) in enumerate(kf_hits):
+                    ev: Dict[str, Any] = {
+                        "id": f"ev-kf-{slice_idx}-{frame_idx}-{row_idx}",
+                        "timestampSec": abs_t,
+                        "ruleId": "cops-killfeed-ocr",
+                        "ruleName": "Kill-Feed Death (OCR)" if kind == "death" else "Kill-Feed OCR",
+                        "category": kind,
+                        "source": "ocr",
+                        "fusedSources": ["killfeed"],
+                        "nccScore": 0.88,
+                        "hsvCoverage": 0.0,
+                        "detailText": row_text,
+                        "tag": "Death" if kind == "death" else "Kill",
+                        "color": "#EF4444" if kind == "death" else "#38BDF8",
+                    }
+                    if clutch_ctx and kind == "kill":
+                        ev["clutchContext"] = clutch_ctx
+                        ev["fusedSources"].append("alive_pips")
+                    events.append(ev)
     finally:
         if proc.poll() is None:
             proc.kill()

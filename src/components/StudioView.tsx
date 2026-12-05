@@ -336,7 +336,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
   const [showOverlay, setShowOverlay] = useState<boolean>(true);
   const [aspectPreset, setAspectPreset] = useState<AspectPreset>('16:9');
   const [facecamCorner, setFacecamCorner] = useState<FacecamCorner>('bottom-left');
-  const [burnCaption, setBurnCaption] = useState<boolean>(true);
+  const [burnCaption, setBurnCaption] = useState<boolean>(false);
   const [loopSelectedClip, setLoopSelectedClip] = useState<boolean>(false);
 
   // Scan, Detections, Candidate Moments & Clips State
