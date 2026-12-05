@@ -235,3 +235,24 @@ export async function exportClips(
   }
   return (await res.json()) as LocalExportResponse;
 }
+
+export async function uploadLocalFile(
+  file: File,
+  baseUrl: string = configuredBaseUrl
+): Promise<string> {
+  const form = new FormData();
+  form.append('file', file, file.name);
+  const res = await fetch(`${baseUrl}/upload`, {
+    method: 'POST',
+    body: form,
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    throw new Error(text || `Local engine /upload failed (${res.status})`);
+  }
+  const data = (await res.json()) as { ok?: boolean; path?: string };
+  if (!data?.path) {
+    throw new Error('Local engine /upload did not return a file path');
+  }
+  return data.path;
+}

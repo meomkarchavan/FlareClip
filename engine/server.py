@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import shutil
 import threading
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -171,6 +174,26 @@ def health() -> Dict[str, Any]:
         "ytdlp": has_ytdlp(),
         "gpuEncoder": detect_gpu_encoder(),
     }
+
+
+UPLOAD_DIR = Path(__file__).resolve().parent / ".uploads"
+
+
+@app.post("/upload")
+async def upload_file(file: UploadFile = File(...)) -> Dict[str, Any]:
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    safe_name = os.path.basename(file.filename or f"upload_{uuid.uuid4().hex[:8]}.mp4")
+    dest = UPLOAD_DIR / safe_name
+    try:
+        with dest.open("wb") as out:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+    finally:
+        await file.close()
+    return {"ok": True, "path": str(dest.resolve())}
 
 
 @app.post("/scan/start")

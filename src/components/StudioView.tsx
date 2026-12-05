@@ -33,6 +33,7 @@ import {
   startScan,
   stopScan,
   subscribeScanEvents,
+  uploadLocalFile,
 } from '../cv/localEngineClient';
 import { CRITICAL_OPS_PRESET } from '../cv/presets';
 import {
@@ -342,6 +343,8 @@ export const StudioView: React.FC<StudioViewProps> = ({
   const [youtubeUrl, setYoutubeUrl] = useState<string>('');
   const localScanJobIdRef = useRef<string | null>(null);
   const localScanUnsubRef = useRef<(() => void) | null>(null);
+  const uploadedVideoFileRef = useRef<File | null>(null);
+  const uploadedServerPathRef = useRef<{ file: File; path: string } | null>(null);
 
   // DOM & Canvas Refs
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
@@ -518,6 +521,8 @@ export const StudioView: React.FC<StudioViewProps> = ({
       setLiveAliveReading(null);
       setScanTelemetry(null);
       setUploadedVideoUrl(url);
+      uploadedVideoFileRef.current = file;
+      uploadedServerPathRef.current = null;
       setUploadedVideoName(file.name);
       setDetectedEvents([]);
       setCandidateMoments([]);
@@ -1095,7 +1100,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
       setIsScanning(true);
       setScanProgress(0);
       setIsPlaying(false);
-      setEvents([]);
+      setDetectedEvents([]);
       setClips([]);
       setStatusMessage(
         trimmedYoutubeUrl
@@ -1109,9 +1114,25 @@ export const StudioView: React.FC<StudioViewProps> = ({
         .filter(Boolean);
 
       try {
+        let resolvedSource = trimmedYoutubeUrl;
+        if (!resolvedSource) {
+          const file = uploadedVideoFileRef.current;
+          if (!file) {
+            throw new Error('No local video file loaded.');
+          }
+          if (uploadedServerPathRef.current?.file === file) {
+            resolvedSource = uploadedServerPathRef.current.path;
+          } else {
+            setStatusMessage('Uploading video to Local Fast Engine...');
+            resolvedSource = await uploadLocalFile(file);
+            uploadedServerPathRef.current = { file, path: resolvedSource };
+            setStatusMessage('Starting Local Fast Engine scan...');
+          }
+        }
+
         const { jobId } = await startScan({
           sourceType: trimmedYoutubeUrl ? 'youtube' : 'local',
-          source: trimmedYoutubeUrl || uploadedVideoName,
+          source: resolvedSource,
           usernameAliases,
           rois: {
             killFeedRoi: ocrConfig.roi,
@@ -1135,7 +1156,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
             if (p.message) setStatusMessage(p.message);
           },
           onEvent: (ev) => {
-            setEvents((prev) => [...prev, ev]);
+            setDetectedEvents((prev) => [...prev, ev]);
           },
           onClips: (incomingClips) => {
             setClips(incomingClips);
@@ -2352,10 +2373,27 @@ export const StudioView: React.FC<StudioViewProps> = ({
     if (!localEngineHealth?.ok || segments.length === 0 || isExporting) return;
     const trimmedYoutubeUrl = youtubeUrl.trim();
     const sourceType: 'local' | 'youtube' = trimmedYoutubeUrl ? 'youtube' : 'local';
-    const source = trimmedYoutubeUrl || uploadedVideoName;
+    let source = trimmedYoutubeUrl;
     if (!source) {
-      setStatusMessage('Load a local video or paste a YouTube URL before exporting.');
-      return;
+      const file = uploadedVideoFileRef.current;
+      if (!file) {
+        setStatusMessage('Load a local video or paste a YouTube URL before exporting.');
+        return;
+      }
+      if (uploadedServerPathRef.current?.file === file) {
+        source = uploadedServerPathRef.current.path;
+      } else {
+        setIsExporting(true);
+        setStatusMessage('Uploading video to Local Fast Engine...');
+        try {
+          source = await uploadLocalFile(file);
+          uploadedServerPathRef.current = { file, path: source };
+        } catch (err) {
+          setIsExporting(false);
+          setStatusMessage(err instanceof Error ? err.message : 'Failed to upload video.');
+          return;
+        }
+      }
     }
     setIsExporting(true);
     setExportProgress(10);
