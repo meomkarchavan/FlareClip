@@ -10,7 +10,11 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "tauri": "tauri"
+    "fetch:sidecars": "node scripts/fetch-sidecars.mjs",
+    "fetch:sidecars:latest": "node scripts/fetch-sidecars.mjs --latest --update-lock",
+    "tauri": "tauri",
+    "tauri:dev": "npm run fetch:sidecars && tauri dev",
+    "tauri:build": "npm run fetch:sidecars && tauri build"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

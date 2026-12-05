@@ -1,0 +1,17 @@
+{
+  "$comment": "Pinned sidecar downloads. Refresh with: npm run fetch:sidecars:latest",
+  "ffmpeg": {
+    "x86_64-pc-windows-msvc": {
+      "version": "9.1",
+      "url": "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+      "sha256": "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
+    }
+  },
+  "ytdlp": {
+    "x86_64-pc-windows-msvc": {
+      "tag": "2026.11.23",
+      "asset": "yt-dlp.exe",
+      "sha256": "622ed48023cac1daa52a3bf3a6ac38f03514de214b5f0fa069389fd0f6d17e5c"
+    }
+  }
+}

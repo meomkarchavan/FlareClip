@@ -26,6 +26,7 @@
     "targets": "all",
     "externalBin": [
       "binaries/ffmpeg",
+      "binaries/ffprobe",
       "binaries/yt-dlp"
     ],
     "resources": [

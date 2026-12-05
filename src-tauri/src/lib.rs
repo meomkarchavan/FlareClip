@@ -154,6 +154,10 @@ fn start_engine(app: &tauri::AppHandle) -> Option<Child> {
         cmd.env("FLARECLIP_YTDLP_BIN", &ytdlp);
         eprintln!("[flareclip] yt-dlp sidecar={}", ytdlp.display());
     }
+    if let Some(ffprobe) = find_sidecar(app, "ffprobe") {
+        cmd.env("FLARECLIP_FFPROBE_BIN", &ffprobe);
+        eprintln!("[flareclip] ffprobe sidecar={}", ffprobe.display());
+    }
 
     #[cfg(target_os = "windows")]
     {
