@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from engine.exporter import (
@@ -174,6 +174,17 @@ def health() -> Dict[str, Any]:
         "ytdlp": has_ytdlp(),
         "gpuEncoder": detect_gpu_encoder(),
     }
+
+
+@app.get("/youtube/stream")
+def youtube_stream(url: str) -> RedirectResponse:
+    import subprocess
+    cmd = ["yt-dlp", "-f", "b[ext=mp4]/b[height<=720]/b", "-g", url]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise HTTPException(status_code=400, detail=f"Failed to resolve YouTube stream: {proc.stderr.strip()}")
+    stream_url = proc.stdout.strip().splitlines()[0]
+    return RedirectResponse(url=stream_url)
 
 
 UPLOAD_DIR = Path(__file__).resolve().parent / ".uploads"

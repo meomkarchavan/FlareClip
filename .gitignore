@@ -6,3 +6,9 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Local Fast Engine runtime artifacts
+engine/.venv/
+engine/.uploads/
+engine/__pycache__/
+exports/

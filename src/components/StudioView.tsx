@@ -29,12 +29,24 @@ import {
 import {
   checkHealth,
   exportClips,
+  getYoutubeStreamUrl,
   LocalEngineHealth,
   startScan,
   stopScan,
   subscribeScanEvents,
   uploadLocalFile,
 } from '../cv/localEngineClient';
+import {
+  clearAllVodMemory,
+  deleteVodMemory,
+  formatRelativeTime,
+  getVodKeyForFile,
+  getVodKeyForYouTube,
+  listRecentVods,
+  loadVodMemory,
+  saveVodMemory,
+  VodMemoryEntry,
+} from '../cv/vodMemoryStore';
 import { CRITICAL_OPS_PRESET } from '../cv/presets';
 import {
   AlivePipsConfig,
@@ -217,6 +229,11 @@ export const StudioView: React.FC<StudioViewProps> = ({
   const [uploadedVideoName, setUploadedVideoName] = useState<string>('');
   const [durationSec, setDurationSec] = useState<number>(0);
   const [isDraggingFile, setIsDraggingFile] = useState<boolean>(false);
+  const [restoredClipCount, setRestoredClipCount] = useState<number | null>(null);
+  const [recentVods, setRecentVods] = useState<VodMemoryEntry[]>(() =>
+    listRecentVods(),
+  );
+  const lastSavedScanSecRef = useRef<number>(0);
 
   // Clip Padding & Merge Window
   const [preRollSec, setPreRollSec] = useState<number>(preset.defaultPreRoll);
@@ -355,8 +372,81 @@ export const StudioView: React.FC<StudioViewProps> = ({
   const timeRef = useRef<number>(0);
   const scanAbortRef = useRef<boolean>(false);
 
-  const hasVideo = Boolean(uploadedVideoUrl);
-  const canScan = hasVideo || Boolean(localEngineHealth?.ok && youtubeUrl.trim());
+  const activeVideoSrc =
+    uploadedVideoUrl ||
+    (localEngineHealth?.ok && youtubeUrl.trim()
+      ? getYoutubeStreamUrl(youtubeUrl.trim())
+      : null);
+  const hasVideo = Boolean(activeVideoSrc);
+  const canScan = hasVideo;
+
+  const activeVodKey = useMemo(() => {
+    if (uploadedVideoFileRef.current) return getVodKeyForFile(uploadedVideoFileRef.current);
+    if (youtubeUrl.trim()) return getVodKeyForYouTube(youtubeUrl);
+    return null;
+  }, [uploadedVideoName, youtubeUrl]);
+
+  // Auto-restore saved VOD memory when a file or YouTube URL is loaded
+  useEffect(() => {
+    if (!activeVodKey) {
+      setRestoredClipCount(null);
+      return;
+    }
+    const saved = loadVodMemory(activeVodKey);
+    if (saved && (saved.clips.length > 0 || saved.detectedEvents.length > 0)) {
+      const montageSet = new Set(saved.montageClipIds || []);
+      const restoredClips = saved.clips.map((c) => ({
+        ...c,
+        inMontage: montageSet.size > 0 ? montageSet.has(c.id) : c.inMontage,
+      }));
+      setClips(restoredClips);
+      setDetectedEvents(saved.detectedEvents || []);
+      setSelectedClipId(restoredClips[0]?.id ?? null);
+      setRestoredClipCount(restoredClips.length);
+      setStatusMessage(`Restored ${restoredClips.length} saved clips.`);
+    } else {
+      setRestoredClipCount(null);
+    }
+  }, [activeVodKey]);
+
+  // Auto-save VOD memory (debounced 600ms)
+  useEffect(() => {
+    if (!activeVodKey) return;
+    if (clips.length === 0 && detectedEvents.length === 0) return;
+
+    const timer = window.setTimeout(() => {
+      const file = uploadedVideoFileRef.current;
+      const entry: VodMemoryEntry = {
+        id: activeVodKey,
+        title: file?.name || youtubeUrl.trim() || activeVodKey,
+        sourceType: file ? 'local' : 'youtube',
+        sourceRef: file?.name || youtubeUrl.trim(),
+        durationSec,
+        usernameAliases: ocrConfig.playerName,
+        clips,
+        detectedEvents,
+        montageClipIds: clips.filter((c) => c.inMontage).map((c) => c.id),
+        lastScannedSec: Math.max(
+          lastSavedScanSecRef.current,
+          Math.round((scanProgress / 100) * durationSec),
+        ),
+        updatedAt: Date.now(),
+      };
+      saveVodMemory(entry);
+      setRecentVods(listRecentVods());
+    }, 600);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    activeVodKey,
+    clips,
+    detectedEvents,
+    durationSec,
+    ocrConfig.playerName,
+    scanProgress,
+    uploadedVideoName,
+    youtubeUrl,
+  ]);
 
   useEffect(() => {
     let active = true;
@@ -1152,7 +1242,8 @@ export const StudioView: React.FC<StudioViewProps> = ({
         localScanJobIdRef.current = jobId;
         localScanUnsubRef.current = subscribeScanEvents(jobId, {
           onProgress: (p) => {
-            setScanProgress(Math.min(100, Math.max(0, Math.round(p.progress))));
+            const pct = p.progress <= 1 ? p.progress * 100 : p.progress;
+            setScanProgress(Math.min(100, Math.max(0, Math.round(pct))));
             if (p.message) setStatusMessage(p.message);
           },
           onEvent: (ev) => {
@@ -2507,10 +2598,10 @@ export const StudioView: React.FC<StudioViewProps> = ({
         className="hidden"
         onChange={handleVideoFileChange}
       />
-      {uploadedVideoUrl && (
+      {activeVideoSrc && (
         <video
           ref={videoRef}
-          src={uploadedVideoUrl}
+          src={activeVideoSrc}
           playsInline
           muted
           crossOrigin="anonymous"
@@ -2572,6 +2663,36 @@ export const StudioView: React.FC<StudioViewProps> = ({
                   Local Fast Engine
                 </span>
               </>
+            )}
+
+            {restoredClipCount !== null && restoredClipCount > 0 && activeVodKey && (
+              <div className="inline-flex items-center gap-1.5 rounded-full border border-[#FF5420]/30 bg-[#FF5420]/10 px-2.5 py-1 text-[11px] font-medium text-[#FF6B3D] whitespace-nowrap shrink-0">
+                <span>Restored {restoredClipCount} saved clips</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRestoredClipCount(null);
+                    runFullScan();
+                  }}
+                  className="rounded px-1.5 py-0.5 text-[10px] font-semibold bg-[#FF5420]/20 hover:bg-[#FF5420]/35 text-white cursor-pointer"
+                >
+                  Re-scan
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    deleteVodMemory(activeVodKey);
+                    setRecentVods(listRecentVods());
+                    setRestoredClipCount(null);
+                    setClips([]);
+                    setDetectedEvents([]);
+                    setSelectedClipId(null);
+                  }}
+                  className="rounded px-1.5 py-0.5 text-[10px] font-semibold bg-white/10 hover:bg-white/20 text-zinc-200 cursor-pointer"
+                >
+                  Forget
+                </button>
+              </div>
             )}
           </div>
 
@@ -3286,28 +3407,6 @@ export const StudioView: React.FC<StudioViewProps> = ({
                       className="studio-slider w-full"
                     />
                   </div>
-
-                  <div>
-                    <div className="mb-1 flex items-center justify-between text-xs">
-                      <span className="text-zinc-400">Burn-in Caption</span>
-                      <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-300 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={burnCaption}
-                          onChange={(e) => setBurnCaption(e.target.checked)}
-                          className="accent-[#FF5420]"
-                        />
-                        Show
-                      </label>
-                    </div>
-                    <input
-                      type="text"
-                      value={selectedClip.caption}
-                      onChange={(e) => updateSelectedClip({ caption: e.target.value })}
-                      placeholder="Short on-screen hook..."
-                      className="w-full rounded-md border border-white/[0.1] bg-[#09090B] px-2.5 py-1 text-xs text-white focus:border-[#FF5420] focus:outline-none"
-                    />
-                  </div>
                 </div>
               </div>
             ) : (
@@ -3340,6 +3439,83 @@ export const StudioView: React.FC<StudioViewProps> = ({
                     <Upload className="h-3.5 w-3.5" />
                     Upload Video
                   </button>
+                )}
+
+                {recentVods.length > 0 && (
+                  <div className="mt-5 w-full max-w-md rounded-xl border border-white/[0.08] bg-[#111115]/90 p-3 text-left">
+                    <div className="mb-2 flex items-center justify-between">
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                        Recent Scans
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          clearAllVodMemory();
+                          setRecentVods([]);
+                        }}
+                        className="text-[11px] text-zinc-500 hover:text-zinc-200 cursor-pointer"
+                      >
+                        Clear History
+                      </button>
+                    </div>
+                    <div className="space-y-1.5">
+                      {recentVods.slice(0, 5).map((entry) => {
+                        const topTags = Array.from(
+                          new Set(entry.clips.flatMap((c) => c.tags || [])),
+                        ).slice(0, 2);
+                        return (
+                          <div
+                            key={entry.id}
+                            className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-white/[0.02] px-2.5 py-1.5 hover:border-white/15"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (entry.sourceType === 'youtube') {
+                                  setYoutubeUrl(entry.sourceRef);
+                                } else {
+                                  setStatusMessage(
+                                    `Re-select "${entry.title}" to restore its ${entry.clips.length} saved clips.`,
+                                  );
+                                  uploadInputRef.current?.click();
+                                }
+                              }}
+                              className="min-w-0 flex-1 text-left cursor-pointer"
+                            >
+                              <div className="truncate text-xs font-medium text-zinc-200">
+                                {entry.title}
+                              </div>
+                              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-zinc-400">
+                                <span className="rounded bg-white/10 px-1.5 py-0.5 text-zinc-200">
+                                  {entry.clips.length} clips
+                                </span>
+                                {topTags.map((tag) => (
+                                  <span
+                                    key={tag}
+                                    className="rounded bg-[#FF5420]/15 px-1.5 py-0.5 text-[#FF6B3D]"
+                                  >
+                                    {tag}
+                                  </span>
+                                ))}
+                                <span>{formatRelativeTime(entry.updatedAt)}</span>
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              title="Forget"
+                              onClick={() => {
+                                deleteVodMemory(entry.id);
+                                setRecentVods(listRecentVods());
+                              }}
+                              className="rounded p-1 text-zinc-500 hover:bg-white/10 hover:text-red-400 cursor-pointer"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
                 )}
               </div>
             )}

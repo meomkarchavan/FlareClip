@@ -116,13 +116,31 @@ def get_ocr_engine():
     return _ocr_engine
 
 
-def run_ocr_text(img_bgr: np.ndarray) -> str:
-    """Run RapidOCR on a BGR image crop and return concatenated uppercase text."""
+def prepare_ocr_crop(crop_bgr: np.ndarray, min_height: int = 96) -> np.ndarray:
+    """
+    Upscale a color BGR ROI crop cleanly with INTER_CUBIC to at least `min_height` px tall
+    and add a 16px dark border so RapidOCR reads small HUD text accurately without binarization.
+    """
+    if crop_bgr.size == 0:
+        return crop_bgr
+    h, w = crop_bgr.shape[:2]
+    if h < min_height and h > 0:
+        scale = min_height / float(h)
+        new_w = max(1, int(round(w * scale)))
+        crop_bgr = cv2.resize(crop_bgr, (new_w, min_height), interpolation=cv2.INTER_CUBIC)
+    return cv2.copyMakeBorder(
+        crop_bgr, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=(15, 15, 15)
+    )
+
+
+def run_ocr_text(img_bgr: np.ndarray, min_height: int = 96) -> str:
+    """Run RapidOCR on an upscaled, bordered color BGR image crop and return concatenated text."""
     if img_bgr.size == 0:
         return ""
+    prepared = prepare_ocr_crop(img_bgr, min_height=min_height)
     ocr = get_ocr_engine()
     with _ocr_lock:
-        result, _ = ocr(img_bgr)
+        result, _ = ocr(prepared)
     if not result:
         return ""
     lines = [item[1] for item in result if len(item) >= 2 and item[1]]
@@ -265,9 +283,8 @@ def inspect_alive_pips(frame: np.ndarray) -> Dict[str, Any]:
             return False
         hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
         # OpenCV HSV: H in [0,179], S in [0,255], V in [0,255]
-        s_norm = hsv[:, :, 1] / 255.0
-        v_norm = hsv[:, :, 2] / 255.0
-        lit_ratio = float(np.mean((s_norm > 0.24) & (v_norm > 0.36)))
+        # S >= 62 (~0.24 * 255) and V >= 92 (~0.36 * 255)
+        lit_ratio = float(np.mean((hsv[:, :, 1] >= 62) & (hsv[:, :, 2] >= 92)))
         return lit_ratio >= 0.35
 
     left_states = [is_pip_lit(p) for p in LEFT_ALIVE_PIPS]
@@ -318,9 +335,7 @@ def _spawn_ffmpeg_pipe(stream_url: str, start_sec: float, duration_sec: float, v
         "ffmpeg",
         "-hide_banner",
         "-loglevel",
-        "info",
-        "-skip_frame",
-        "nokey",
+        "error",
         "-ss",
         f"{start_sec:.3f}",
         "-t",
@@ -338,7 +353,7 @@ def _spawn_ffmpeg_pipe(stream_url: str, start_sec: float, duration_sec: float, v
     return subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
         bufsize=FRAME_BYTES * 2,
     )
 
@@ -352,7 +367,7 @@ def _scan_slice_pass1(
     cancel_event: Optional[threading.Event],
     progress_cb: Optional[Callable[[int, float], None]] = None,
 ) -> List[Dict[str, Any]]:
-    """Run Pass 1 keyframe scan on a single time slice."""
+    """Run Pass 1 exact 1 FPS scan on a single time slice."""
     events: List[Dict[str, Any]] = []
     if length_sec <= 0 or (cancel_event and cancel_event.is_set()):
         return events
@@ -361,28 +376,11 @@ def _scan_slice_pass1(
         stream_url,
         start_sec,
         length_sec,
-        f"scale={FRAME_W}:{FRAME_H},showinfo",
+        f"fps=1,scale={FRAME_W}:{FRAME_H}",
     )
 
-    pts_list: List[float] = []
-    pts_lock = threading.Lock()
-    pts_re = re.compile(r"pts_time:([0-9]+\.?[0-9]*)")
-
-    def read_stderr():
-        assert proc.stderr is not None
-        for raw_line in proc.stderr:
-            if cancel_event and cancel_event.is_set():
-                break
-            line = raw_line.decode("utf-8", errors="ignore")
-            m = pts_re.search(line)
-            if m:
-                with pts_lock:
-                    pts_list.append(float(m.group(1)))
-
-    stderr_thread = threading.Thread(target=read_stderr, daemon=True)
-    stderr_thread.start()
-
     prev_kf_sig: Optional[np.ndarray] = None
+    prev_medal_sig: Optional[np.ndarray] = None
     prev_banner_sig: Optional[np.ndarray] = None
     frame_idx = 0
     player_upper = player_name.strip().upper()
@@ -398,8 +396,7 @@ def _scan_slice_pass1(
                 break
 
             frame = np.frombuffer(raw, dtype=np.uint8).reshape((FRAME_H, FRAME_W, 3))
-            with pts_lock:
-                rel_t = pts_list[frame_idx] if frame_idx < len(pts_list) else (frame_idx * 1.0)
+            rel_t = float(frame_idx)
             abs_t = round(start_sec + rel_t, 2)
             frame_idx += 1
 
@@ -415,7 +412,7 @@ def _scan_slice_pass1(
                 banner_crop, prev_banner_sig, lum_thresh=180, min_white_ratio=0.015
             )
             if run_banner:
-                banner_text = run_ocr_text(banner_crop)
+                banner_text = run_ocr_text(banner_crop, min_height=96)
                 matched = _match_banner(banner_text)
                 if matched:
                     cat, tag = matched
@@ -443,13 +440,44 @@ def _scan_slice_pass1(
             pips = inspect_alive_pips(frame)
             clutch_ctx = pips.get("clutchContext")
 
-            # 4. Kill-Feed OCR
+            # 4. Medal Label OCR (directly in Pass 1 at 1 FPS)
+            medal_crop = crop_roi(frame, MEDAL_LABEL_ROI)
+            run_medal, prev_medal_sig = check_white_text_gate(
+                medal_crop, prev_medal_sig, lum_thresh=185, min_white_ratio=0.012
+            )
+            if run_medal:
+                medal_text = run_ocr_text(medal_crop, min_height=96)
+                spec = _match_medal(medal_text)
+                if spec:
+                    medal_ev: Dict[str, Any] = {
+                        "id": f"ev-medal-{slice_idx}-{frame_idx}",
+                        "timestampSec": abs_t,
+                        "ruleId": "cops-medal-ocr",
+                        "ruleName": "Medal Label OCR",
+                        "category": spec["category"],
+                        "source": "medal_ocr",
+                        "fusedSources": ["medal_ocr"],
+                        "nccScore": 0.94,
+                        "hsvCoverage": 0.0,
+                        "detailText": medal_text,
+                        "tag": spec["displayTag"],
+                        "medalBadge": spec["displayTag"],
+                        "medalTag": spec["tag"],
+                        "streakCount": spec["streakCount"],
+                        "color": "#FF5420",
+                    }
+                    if clutch_ctx:
+                        medal_ev["clutchContext"] = clutch_ctx
+                        medal_ev["fusedSources"].append("alive_pips")
+                    events.append(medal_ev)
+
+            # 5. Kill-Feed OCR
             kf_crop = crop_roi(frame, KILL_FEED_ROI)
             run_kf, prev_kf_sig = check_white_text_gate(
                 kf_crop, prev_kf_sig, lum_thresh=180, min_white_ratio=0.01
             )
             if run_kf:
-                kf_text = run_ocr_text(kf_crop)
+                kf_text = run_ocr_text(kf_crop, min_height=180)
                 kf_up = kf_text.upper()
                 if kf_text and "ASSIST" not in kf_up:
                     is_match = (player_upper in kf_up) if player_upper else (len(kf_up) >= 4)
@@ -476,7 +504,6 @@ def _scan_slice_pass1(
         if proc.poll() is None:
             proc.kill()
         proc.wait()
-        stderr_thread.join(timeout=1.0)
 
     return events
 
@@ -903,32 +930,6 @@ def scan_vod(
         ]
         for fut in as_completed(futures):
             raw_events.extend(fut.result())
-
-    if cancel_event and cancel_event.is_set():
-        return {"cancelled": True, "events": [], "candidates": [], "clips": [], "durationSec": duration}
-
-    # Pass 2: 0.25s medal micro-scan around killfeed timestamps
-    kill_times = sorted({e["timestampSec"] for e in raw_events if e["source"] == "ocr"})
-    if kill_times:
-        with ThreadPoolExecutor(max_workers=min(4, len(kill_times))) as pool:
-            futs = [
-                pool.submit(_scan_medal_micro_window, resolved.stream_url, kt, duration, cancel_event)
-                for kt in kill_times
-            ]
-            done_cnt = 0
-            for fut in as_completed(futs):
-                done_cnt += 1
-                res = fut.result()
-                if res:
-                    raw_events.append(res)
-                if progress_cb:
-                    progress_cb(
-                        {
-                            "type": "progress",
-                            "phase": "pass2",
-                            "progress": round(done_cnt / len(kill_times), 3),
-                        }
-                    )
 
     if cancel_event and cancel_event.is_set():
         return {"cancelled": True, "events": [], "candidates": [], "clips": [], "durationSec": duration}

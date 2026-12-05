@@ -87,6 +87,13 @@ export function setLocalEngineBaseUrl(url: string): void {
   configuredBaseUrl = url.replace(/\/+$/, '') || DEFAULT_LOCAL_ENGINE_URL;
 }
 
+export function getYoutubeStreamUrl(
+  youtubeUrl: string,
+  baseUrl: string = getLocalEngineBaseUrl(),
+): string {
+  return `${baseUrl}/youtube/stream?url=${encodeURIComponent(youtubeUrl)}`;
+}
+
 export async function checkHealth(
   baseUrl: string = configuredBaseUrl
 ): Promise<LocalEngineHealth | null> {
