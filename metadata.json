@@ -1,0 +1,6 @@
+{
+  "name": "FlareClip",
+  "description": "Automated gaming highlight detector and vertical clip studio powered by computer vision, template matching, and HUD ROI analysis.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
