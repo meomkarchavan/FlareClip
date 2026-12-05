@@ -21,6 +21,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -39,6 +40,40 @@ _ocr_lock = threading.Lock()
 FRAME_W = 854
 FRAME_H = 480
 FRAME_BYTES = FRAME_W * FRAME_H * 3
+
+
+def _resolve_binary(env_name: str, default: str) -> str:
+    """Prefer FLARECLIP_*_BIN (bundled sidecar), else fall back to PATH."""
+    candidate = os.environ.get(env_name)
+    if candidate:
+        candidate = candidate.strip().strip('"')
+        if os.path.isfile(candidate) or shutil.which(candidate):
+            return candidate
+    return shutil.which(default) or default
+
+
+def _resolve_ffprobe() -> str:
+    explicit = os.environ.get("FLARECLIP_FFPROBE_BIN")
+    if explicit:
+        explicit = explicit.strip().strip('"')
+        if os.path.isfile(explicit) or shutil.which(explicit):
+            return explicit
+    found = shutil.which("ffprobe")
+    if found:
+        return found
+    if os.path.isabs(FFMPEG_BIN):
+        sibling = os.path.join(
+            os.path.dirname(FFMPEG_BIN),
+            "ffprobe.exe" if os.name == "nt" else "ffprobe",
+        )
+        if os.path.isfile(sibling):
+            return sibling
+    return "ffprobe"
+
+
+FFMPEG_BIN = _resolve_binary("FLARECLIP_FFMPEG_BIN", "ffmpeg")
+YTDLP_BIN = _resolve_binary("FLARECLIP_YTDLP_BIN", "yt-dlp")
+FFPROBE_BIN = _resolve_ffprobe()
 
 # Exact Critical Ops Renewed normalized HUD coordinates (from src/cv/presets.ts)
 KILL_FEED_ROI = {"x": 0.68, "y": 0.22, "w": 0.315, "h": 0.16}
@@ -317,11 +352,11 @@ def resolve_source(source: str) -> ResolvedSource:
     For YouTube URLs, uses `yt-dlp -f "bv*[height<=480]" -g <URL>` with 0 bytes saved to disk.
     """
     if is_url(source):
-        cmd_url = ["yt-dlp", "-f", "bv*[height<=480]", "-g", source]
+        cmd_url = [YTDLP_BIN, "-f", "bv*[height<=480]", "-g", source]
         res_url = subprocess.run(cmd_url, capture_output=True, text=True, check=True)
         stream_url = res_url.stdout.strip().splitlines()[0].strip()
 
-        cmd_dur = ["yt-dlp", "--get-duration", source]
+        cmd_dur = [YTDLP_BIN, "--get-duration", source]
         res_dur = subprocess.run(cmd_dur, capture_output=True, text=True)
         duration_sec = _parse_duration_str(res_dur.stdout.strip())
         if duration_sec <= 0:
@@ -350,7 +385,7 @@ def _parse_duration_str(dur_str: str) -> float:
 
 def _ffprobe_duration(path_or_url: str) -> float:
     cmd = [
-        "ffprobe",
+        FFPROBE_BIN,
         "-v",
         "error",
         "-show_entries",
@@ -475,7 +510,7 @@ def _match_medal(text: str) -> Optional[Dict[str, Any]]:
 
 def _spawn_ffmpeg_pipe(stream_url: str, start_sec: float, duration_sec: float, vf: str) -> subprocess.Popen:
     cmd = [
-        "ffmpeg",
+        FFMPEG_BIN,
         "-hide_banner",
         "-loglevel",
         "error",
@@ -668,7 +703,7 @@ def _scan_medal_micro_window(
         return None
 
     cmd = [
-        "ffmpeg",
+        FFMPEG_BIN,
         "-hide_banner",
         "-loglevel",
         "error",
@@ -859,9 +894,21 @@ def cluster_events_into_clips(
     rounds: List[List[Dict[str, Any]]] = []
     round_buf: List[Dict[str, Any]] = []
     last_kill_sec = -999.0
+    last_round_win_t = -999.0
 
     for ev in sorted_evs:
         if ev["category"] in KILL_CATEGORIES:
+            # Trailing kill-feed rows land a few seconds after the win banner (the
+            # 5th ace kill is often still animating). Attribute them to the round
+            # that just ended instead of the next round buffer.
+            if (
+                not round_buf
+                and rounds
+                and last_round_win_t > -900.0
+                and (ev["timestampSec"] - last_round_win_t) <= 4.5
+            ):
+                rounds[-1].append(ev)
+                continue
             if round_buf and last_kill_sec > -900 and (ev["timestampSec"] - last_kill_sec > 45.0):
                 rounds.append(round_buf)
                 round_buf = []
@@ -872,6 +919,7 @@ def cluster_events_into_clips(
             rounds.append(round_buf)
             round_buf = []
             last_kill_sec = -999.0
+            last_round_win_t = ev["timestampSec"]
     if round_buf:
         rounds.append(round_buf)
 
@@ -931,8 +979,13 @@ def cluster_events_into_clips(
     for idx, (cluster, is_round_scoped) in enumerate(clusters):
         first_t = cluster[0]["timestampSec"]
         last_t = cluster[-1]["timestampSec"]
+        rw_end_ev = next((e for e in cluster if e["category"] == "round_win"), None)
         start_sec = max(0.0, round(first_t - pre_roll_sec, 2))
-        end_sec = min(duration_sec, round(last_t + post_roll_sec, 2))
+        end_candidate = last_t + post_roll_sec
+        if rw_end_ev is not None:
+            # Pad past the win banner so late round-ending kills stay in the clip.
+            end_candidate = max(end_candidate, rw_end_ev["timestampSec"] + 3.0)
+        end_sec = min(duration_sec, round(end_candidate, 2))
         _, eff_kills = _count_unique_visual_kills(cluster)
 
         clutches = [e["clutchContext"] for e in cluster if e.get("clutchContext")]
@@ -943,7 +996,7 @@ def cluster_events_into_clips(
         has_ns = any(e["category"] == "noscope" or e.get("medalTag") == "noscope" for e in cluster)
         has_kn = any(e["category"] == "knife" or e.get("medalTag") == "knife" for e in cluster)
         has_ace = any(e["category"] == "ace" or e.get("medalTag") == "ace" for e in cluster) or eff_kills >= 5
-        rw_ev = next((e for e in cluster if e["category"] == "round_win"), None)
+        rw_ev = rw_end_ev
         has_vic = any(e["category"] == "victory" for e in cluster)
 
         tags: List[str] = []
@@ -1035,6 +1088,12 @@ def scan_vod(
     t0 = time.time()
     resolved = resolve_source(source)
     duration = resolved.duration_sec
+    print(
+        f"[phase] resolve: {time.time() - t0:.2f}s duration={duration:.1f}s remote={resolved.is_remote}",
+        file=sys.stderr,
+        flush=True,
+    )
+    stage_t = time.time()
 
     if cancel_event and cancel_event.is_set():
         return {"cancelled": True, "events": [], "candidates": [], "clips": [], "durationSec": duration}
@@ -1047,11 +1106,17 @@ def scan_vod(
     def on_slice_progress(idx: int, frac: float):
         slice_progress[idx] = frac
         if progress_cb:
+            overall = sum(slice_progress) / num_workers
+            pct = max(0, min(99, int(round(overall * 100))))
             progress_cb(
                 {
                     "type": "progress",
                     "phase": "pass1",
-                    "progress": round(sum(slice_progress) / num_workers, 3),
+                    "progress": round(overall, 3),
+                    "message": (
+                        f"Scanning {pct}% · OCR pass 1/2"
+                        f" ({num_workers} worker{'s' if num_workers != 1 else ''})"
+                    ),
                 }
             )
 
@@ -1073,10 +1138,24 @@ def scan_vod(
         for fut in as_completed(futures):
             raw_events.extend(fut.result())
 
+    print(
+        f"[phase] pass1: {time.time() - stage_t:.2f}s workers={num_workers} events={len(raw_events)}",
+        file=sys.stderr,
+        flush=True,
+    )
+    stage_t = time.time()
+
     if cancel_event and cancel_event.is_set():
         return {"cancelled": True, "events": [], "candidates": [], "clips": [], "durationSec": duration}
 
     fused = fuse_events(raw_events)
+    print(
+        f"[phase] fuse: {time.time() - stage_t:.2f}s fused={len(fused)}",
+        file=sys.stderr,
+        flush=True,
+    )
+    stage_t = time.time()
+
     candidates = build_candidate_moments(fused)
     clips = cluster_events_into_clips(
         fused,
@@ -1084,6 +1163,11 @@ def scan_vod(
         pre_roll_sec=pre_roll_sec,
         post_roll_sec=post_roll_sec,
         merge_window_sec=merge_window_sec,
+    )
+    print(
+        f"[phase] cluster: {time.time() - stage_t:.2f}s candidates={len(candidates)} clips={len(clips)} total={time.time() - t0:.2f}s",
+        file=sys.stderr,
+        flush=True,
     )
 
     return {

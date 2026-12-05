@@ -29,8 +29,11 @@ import {
 import {
   checkHealth,
   exportClips,
+  getMediaUrl,
   getYoutubeStreamUrl,
   LocalEngineHealth,
+  PickedLocalFile,
+  pickLocalFile,
   startScan,
   stopScan,
   subscribeScanEvents,
@@ -362,6 +365,8 @@ export const StudioView: React.FC<StudioViewProps> = ({
   const localScanUnsubRef = useRef<(() => void) | null>(null);
   const uploadedVideoFileRef = useRef<File | null>(null);
   const uploadedServerPathRef = useRef<{ file: File; path: string } | null>(null);
+  // Real on-disk path chosen through the Local Fast Engine's native picker.
+  const uploadedDiskPathRef = useRef<string | null>(null);
 
   // DOM & Canvas Refs
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
@@ -543,20 +548,79 @@ export const StudioView: React.FC<StudioViewProps> = ({
     };
   }, []);
 
+  // Load a video the Local Fast Engine picked from disk. We stream it back from
+  // /media (Range/206) and hand the real path to /scan/start — no upload, no RAM hit.
+  const loadDiskVideo = useCallback((picked: PickedLocalFile) => {
+    if (uploadedUrlRef.current) {
+      URL.revokeObjectURL(uploadedUrlRef.current);
+      uploadedUrlRef.current = null;
+    }
+    scanAbortRef.current = true;
+    setCropTarget(null);
+    setLastOcrResult(null);
+    setLastMedalLabelResult(null);
+    setLastBannerResult(null);
+    setFrameDebugResult(null);
+    setLiveAliveReading(null);
+    setScanTelemetry(null);
+    setUploadedVideoUrl(getMediaUrl(picked.path));
+    uploadedVideoFileRef.current = null;
+    uploadedServerPathRef.current = null;
+    uploadedDiskPathRef.current = picked.path;
+    setUploadedVideoName(picked.name);
+    setDetectedEvents([]);
+    setCandidateMoments([]);
+    setClips([]);
+    setSelectedClipId(null);
+    setLoopSelectedClip(false);
+    setIsPlaying(true);
+    setAudioAnalysis(buildEmptyAudioResult(30));
+    setAudioSkippedLargeVod(true);
+    const sizeGb = picked.size > 0 ? (picked.size / (1024 * 1024 * 1024)).toFixed(2) : '?';
+    setStatusMessage(
+      `Loaded ${picked.name} (${sizeGb} GB) from disk via Local Fast Engine — streaming with Range seeks. Click Scan Video.`
+    );
+  }, []);
+
+  // Prefer the native OS picker (real path, zero-copy scan). Fall back to the
+  // browser <input type="file"> when the engine is offline (web build).
+  const openRecordingPicker = useCallback(async () => {
+    if (localEngineHealth?.ok) {
+      try {
+        const picked = await pickLocalFile();
+        if (picked) {
+          loadDiskVideo(picked);
+        } else {
+          setStatusMessage('File selection cancelled.');
+        }
+        return;
+      } catch (err) {
+        setStatusMessage(
+          `Native picker unavailable (${err instanceof Error ? err.message : 'unknown error'}); using browser file picker.`
+        );
+      }
+    }
+    uploadInputRef.current?.click();
+  }, [localEngineHealth?.ok, loadDiskVideo]);
+
   // Wire navbar upload trigger
   useEffect(() => {
-    externalUploadRef.current = () => uploadInputRef.current?.click();
+    externalUploadRef.current = () => {
+      void openRecordingPicker();
+    };
     return () => {
       externalUploadRef.current = null;
     };
-  }, [externalUploadRef]);
+  }, [externalUploadRef, openRecordingPicker]);
 
   useEffect(() => {
     if (autoTriggerUpload) {
       onConsumeAutoUpload();
-      setTimeout(() => uploadInputRef.current?.click(), 80);
+      setTimeout(() => {
+        void openRecordingPicker();
+      }, 80);
     }
-  }, [autoTriggerUpload, onConsumeAutoUpload]);
+  }, [autoTriggerUpload, onConsumeAutoUpload, openRecordingPicker]);
 
   const ensureRawCanvas = useCallback(() => {
     if (!rawFrameCanvasRef.current) {
@@ -613,6 +677,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
       setUploadedVideoUrl(url);
       uploadedVideoFileRef.current = file;
       uploadedServerPathRef.current = null;
+      uploadedDiskPathRef.current = null;
       setUploadedVideoName(file.name);
       setDetectedEvents([]);
       setCandidateMoments([]);
@@ -1206,17 +1271,22 @@ export const StudioView: React.FC<StudioViewProps> = ({
       try {
         let resolvedSource = trimmedYoutubeUrl;
         if (!resolvedSource) {
-          const file = uploadedVideoFileRef.current;
-          if (!file) {
-            throw new Error('No local video file loaded.');
-          }
-          if (uploadedServerPathRef.current?.file === file) {
-            resolvedSource = uploadedServerPathRef.current.path;
+          const diskPath = uploadedDiskPathRef.current;
+          if (diskPath) {
+            resolvedSource = diskPath;
           } else {
-            setStatusMessage('Uploading video to Local Fast Engine...');
-            resolvedSource = await uploadLocalFile(file);
-            uploadedServerPathRef.current = { file, path: resolvedSource };
-            setStatusMessage('Starting Local Fast Engine scan...');
+            const file = uploadedVideoFileRef.current;
+            if (!file) {
+              throw new Error('No local video file loaded.');
+            }
+            if (uploadedServerPathRef.current?.file === file) {
+              resolvedSource = uploadedServerPathRef.current.path;
+            } else {
+              setStatusMessage('Uploading video to Local Fast Engine...');
+              resolvedSource = await uploadLocalFile(file);
+              uploadedServerPathRef.current = { file, path: resolvedSource };
+              setStatusMessage('Starting Local Fast Engine scan...');
+            }
           }
         }
 
@@ -2466,23 +2536,28 @@ export const StudioView: React.FC<StudioViewProps> = ({
     const sourceType: 'local' | 'youtube' = trimmedYoutubeUrl ? 'youtube' : 'local';
     let source = trimmedYoutubeUrl;
     if (!source) {
-      const file = uploadedVideoFileRef.current;
-      if (!file) {
-        setStatusMessage('Load a local video or paste a YouTube URL before exporting.');
-        return;
-      }
-      if (uploadedServerPathRef.current?.file === file) {
-        source = uploadedServerPathRef.current.path;
+      const diskPath = uploadedDiskPathRef.current;
+      if (diskPath) {
+        source = diskPath;
       } else {
-        setIsExporting(true);
-        setStatusMessage('Uploading video to Local Fast Engine...');
-        try {
-          source = await uploadLocalFile(file);
-          uploadedServerPathRef.current = { file, path: source };
-        } catch (err) {
-          setIsExporting(false);
-          setStatusMessage(err instanceof Error ? err.message : 'Failed to upload video.');
+        const file = uploadedVideoFileRef.current;
+        if (!file) {
+          setStatusMessage('Load a local video or paste a YouTube URL before exporting.');
           return;
+        }
+        if (uploadedServerPathRef.current?.file === file) {
+          source = uploadedServerPathRef.current.path;
+        } else {
+          setIsExporting(true);
+          setStatusMessage('Uploading video to Local Fast Engine...');
+          try {
+            source = await uploadLocalFile(file);
+            uploadedServerPathRef.current = { file, path: source };
+          } catch (err) {
+            setIsExporting(false);
+            setStatusMessage(err instanceof Error ? err.message : 'Failed to upload video.');
+            return;
+          }
         }
       }
     }
@@ -2639,7 +2714,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
 
             <button
               type="button"
-              onClick={() => uploadInputRef.current?.click()}
+              onClick={() => { void openRecordingPicker(); }}
               className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.12] px-3 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:border-white/25 hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Upload className="h-3.5 w-3.5" />
@@ -2854,13 +2929,13 @@ export const StudioView: React.FC<StudioViewProps> = ({
                 onDragOver={handleStageDragOver}
                 onDragLeave={handleStageDragLeave}
                 onDrop={handleStageDrop}
-                onClick={() => uploadInputRef.current?.click()}
+                onClick={() => { void openRecordingPicker(); }}
                 role="button"
                 tabIndex={0}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
-                    uploadInputRef.current?.click();
+                    void openRecordingPicker();
                   }
                 }}
                 className={`relative flex aspect-video w-full flex-col items-center justify-center rounded-lg border-2 border-dashed p-8 text-center transition-colors cursor-pointer ${
@@ -3433,7 +3508,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
                 ) : (
                   <button
                     type="button"
-                    onClick={() => uploadInputRef.current?.click()}
+                    onClick={() => { void openRecordingPicker(); }}
                     className="inline-flex items-center gap-2 rounded-lg bg-[#FF5420] px-4 py-2 text-xs font-semibold text-white hover:bg-[#FF6B3D] whitespace-nowrap cursor-pointer"
                   >
                     <Upload className="h-3.5 w-3.5" />
@@ -3477,7 +3552,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
                                   setStatusMessage(
                                     `Re-select "${entry.title}" to restore its ${entry.clips.length} saved clips.`,
                                   );
-                                  uploadInputRef.current?.click();
+                                  void openRecordingPicker();
                                 }
                               }}
                               className="min-w-0 flex-1 text-left cursor-pointer"

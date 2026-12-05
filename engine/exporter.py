@@ -16,16 +16,68 @@ GPU_ENCODER_PRIORITY = ("h264_nvenc", "h264_amf", "h264_qsv")
 _CACHED_GPU_ENCODER: Optional[str] = None
 
 
+def _resolve_binary(env_name: str, default: str) -> str:
+    """Prefer the bundled sidecar path from env, else fall back to PATH."""
+    candidate = os.environ.get(env_name)
+    if candidate:
+        candidate = candidate.strip().strip('"')
+        if Path(candidate).is_file() or shutil.which(candidate):
+            return candidate
+    return shutil.which(default) or default
+
+
+def ffmpeg_bin() -> str:
+    return _resolve_binary("FLARECLIP_FFMPEG_BIN", "ffmpeg")
+
+
+def ytdlp_bin() -> str:
+    return _resolve_binary("FLARECLIP_YTDLP_BIN", "yt-dlp")
+
+
 def has_ffmpeg() -> bool:
-    return shutil.which("ffmpeg") is not None
+    return bool(shutil.which(ffmpeg_bin()))
 
 
 def has_ytdlp() -> bool:
-    return shutil.which("yt-dlp") is not None
+    return bool(shutil.which(ytdlp_bin()))
+
+
+def _encoder_probe(encoder: str) -> bool:
+    """Return True only if this encoder can actually open and encode a frame.
+
+    ffmpeg lists h264_nvenc/amf/qsv even when the driver or GPU session is
+    unavailable, so `-encoders` alone produces false positives that fail the
+    export with "Could not open encoder before EOF".
+    """
+    cmd = [
+        ffmpeg_bin(),
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=320x240:r=30:d=0.1",
+        "-frames:v",
+        "2",
+        *_encoder_args(encoder),
+        "-f",
+        "null",
+        "-",
+    ]
+    try:
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=20,
+            check=False,
+        ).returncode == 0
+    except Exception:
+        return False
 
 
 def detect_gpu_encoder(force_refresh: bool = False) -> str:
-    """Detect available hardware H.264 encoder via ffmpeg -encoders, fallback to libx264."""
+    """Pick the first hardware H.264 encoder that really works, else libx264."""
     global _CACHED_GPU_ENCODER
     if _CACHED_GPU_ENCODER is not None and not force_refresh:
         return _CACHED_GPU_ENCODER
@@ -36,7 +88,7 @@ def detect_gpu_encoder(force_refresh: bool = False) -> str:
 
     try:
         proc = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-encoders"],
+            [ffmpeg_bin(), "-hide_banner", "-encoders"],
             capture_output=True,
             text=True,
             timeout=10,
@@ -44,7 +96,7 @@ def detect_gpu_encoder(force_refresh: bool = False) -> str:
         )
         output = proc.stdout + "\n" + proc.stderr
         for enc in GPU_ENCODER_PRIORITY:
-            if re.search(rf"\b{re.escape(enc)}\b", output):
+            if re.search(rf"\b{re.escape(enc)}\b", output) and _encoder_probe(enc):
                 _CACHED_GPU_ENCODER = enc
                 return enc
     except Exception:
@@ -122,7 +174,7 @@ def export_clip(
         section = f"*{start_sec:.3f}-{end_sec:.3f}"
         if aspect_preset == "16:9":
             cmd = [
-                "yt-dlp",
+                ytdlp_bin(),
                 "--download-sections", section,
                 "-f", "bv*[height<=1080]+ba/b",
                 "--merge-output-format", "mp4",
@@ -136,7 +188,7 @@ def export_clip(
         with tempfile.TemporaryDirectory(prefix="flareclip_yt_") as tmpdir:
             tmp_mp4 = Path(tmpdir) / "section.mp4"
             dl_cmd = [
-                "yt-dlp",
+                ytdlp_bin(),
                 "--download-sections", section,
                 "-f", "bv*[height<=1080]+ba/b",
                 "--merge-output-format", "mp4",
@@ -153,7 +205,7 @@ def export_clip(
 
             vf = _build_9_16_filter(aspect_preset)
             ff_cmd = [
-                "ffmpeg", "-y",
+                ffmpeg_bin(), "-y",
                 "-i", str(tmp_mp4),
                 "-filter_complex", vf,
                 "-map", "[outv]",
@@ -172,7 +224,7 @@ def export_clip(
 
     if aspect_preset == "16:9":
         cmd = [
-            "ffmpeg", "-y",
+            ffmpeg_bin(), "-y",
             "-ss", f"{start_sec:.3f}",
             "-to", f"{end_sec:.3f}",
             "-i", source,
@@ -185,7 +237,7 @@ def export_clip(
 
     vf = _build_9_16_filter(aspect_preset)
     cmd = [
-        "ffmpeg", "-y",
+        ffmpeg_bin(), "-y",
         "-ss", f"{start_sec:.3f}",
         "-to", f"{end_sec:.3f}",
         "-i", source,
@@ -242,7 +294,7 @@ def export_montage(
         concat_file.write_text("\n".join(concat_lines), encoding="utf-8")
 
         cmd = [
-            "ffmpeg", "-y",
+            ffmpeg_bin(), "-y",
             "-f", "concat",
             "-safe", "0",
             "-i", str(concat_file),

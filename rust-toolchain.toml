@@ -1,0 +1,5 @@
+# FlareClip is a Windows Tauri v2 desktop app that bundles x86_64-pc-windows-msvc
+# sidecars, so the Rust host toolchain must be MSVC (the GNU host needs MinGW's
+# libgcc, which is not part of the Tauri prerequisite set).
+[toolchain]
+channel = "stable-x86_64-pc-windows-msvc"

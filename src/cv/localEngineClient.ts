@@ -6,7 +6,10 @@ import {
   NormalizedRect,
 } from './types';
 
-export const DEFAULT_LOCAL_ENGINE_URL = 'http://localhost:8765';
+// Always use the literal IPv4 loopback: on Windows `localhost` can resolve to
+// `::1` first, which the engine (bound to 127.0.0.1) does not listen on, making
+// every request stall until the timeout.
+export const DEFAULT_LOCAL_ENGINE_URL = 'http://127.0.0.1:8765';
 
 export interface LocalEngineHealth {
   ok: boolean;
@@ -92,6 +95,44 @@ export function getYoutubeStreamUrl(
   baseUrl: string = getLocalEngineBaseUrl(),
 ): string {
   return `${baseUrl}/youtube/stream?url=${encodeURIComponent(youtubeUrl)}`;
+}
+
+export interface PickedLocalFile {
+  path: string;
+  name: string;
+  size: number;
+}
+
+/**
+ * Ask the local engine to show a native OS file picker. Returns the real path on
+ * disk, which lets the engine scan/export multi-GB VODs without uploading them
+ * through the browser.
+ */
+export async function pickLocalFile(
+  baseUrl: string = configuredBaseUrl
+): Promise<PickedLocalFile | null> {
+  const res = await fetch(`${baseUrl}/pick-file`, { method: 'GET' });
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    throw new Error(text || `Local engine /pick-file failed (${res.status})`);
+  }
+  const data = (await res.json()) as Partial<PickedLocalFile> & {
+    cancelled?: boolean;
+  };
+  if (data.cancelled || !data.path) return null;
+  return {
+    path: data.path,
+    name: data.name || data.path.replace(/^.*[\\/]/, ''),
+    size: typeof data.size === 'number' ? data.size : 0,
+  };
+}
+
+/** Range-streamable preview URL for a file already on disk. */
+export function getMediaUrl(
+  diskPath: string,
+  baseUrl: string = getLocalEngineBaseUrl(),
+): string {
+  return `${baseUrl}/media?path=${encodeURIComponent(diskPath)}`;
 }
 
 export async function checkHealth(

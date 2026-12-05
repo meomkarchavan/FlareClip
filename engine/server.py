@@ -1,20 +1,20 @@
-"""FlareClip Local Fast Engine HTTP + SSE server (http://localhost:8765)."""
+"""FlareClip Local Fast Engine HTTP + SSE server (http://127.0.0.1:8765)."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import os
-import shutil
 import threading
 import uuid
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from engine.exporter import (
@@ -23,9 +23,33 @@ from engine.exporter import (
     export_montage,
     has_ffmpeg,
     has_ytdlp,
+    ytdlp_bin,
 )
 
-app = FastAPI(title="FlareClip Local Fast Engine", version="1.0.0")
+@asynccontextmanager
+async def _lifespan(_: FastAPI):
+    """Quiet the normal WinError 10054 noise when a <video> aborts a Range read."""
+    loop = asyncio.get_running_loop()
+    previous = loop.get_exception_handler()
+
+    def _handle(loop: asyncio.AbstractEventLoop, context: Dict[str, Any]) -> None:
+        exc = context.get("exception")
+        if isinstance(exc, (ConnectionResetError, ConnectionAbortedError)):
+            return
+        if previous is not None:
+            previous(loop, context)
+        else:
+            loop.default_exception_handler(context)
+
+    loop.set_exception_handler(_handle)
+    yield
+
+
+app = FastAPI(
+    title="FlareClip Local Fast Engine",
+    version="1.0.0",
+    lifespan=_lifespan,
+)
 
 app.add_middleware(
     CORSMiddleware,
@@ -190,7 +214,7 @@ def youtube_stream(url: str, request: Request) -> Response:
     if cached and (now - cached[1]) < 300:
         stream_url = cached[0]
     else:
-        cmd = ["yt-dlp", "-f", "18/bv*[height<=480]/b", "-g", url]
+        cmd = [ytdlp_bin(), "-f", "18/bv*[height<=480]/b", "-g", url]
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
         if proc.returncode != 0 or not proc.stdout.strip():
             raise HTTPException(
@@ -257,6 +281,93 @@ async def upload_file(file: UploadFile = File(...)) -> Dict[str, Any]:
     finally:
         await file.close()
     return {"ok": True, "path": str(dest.resolve())}
+
+
+_PICK_LOCK = threading.Lock()
+_MEDIA_EXTENSIONS = {
+    ".mp4",
+    ".mov",
+    ".mkv",
+    ".webm",
+    ".avi",
+    ".m4v",
+    ".ts",
+    ".m2ts",
+}
+
+
+def _pick_file_blocking() -> str:
+    """Show a native OS file dialog. Must run on its own thread for Tk."""
+    import tkinter as tk
+    from tkinter import filedialog
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        root.attributes("-topmost", True)
+    except Exception:
+        pass
+    try:
+        return filedialog.askopenfilename(
+            title="Select a Critical Ops recording",
+            filetypes=[
+                ("Video files", "*.mp4 *.mov *.mkv *.webm *.avi *.m4v *.ts"),
+                ("All files", "*.*"),
+            ],
+        )
+    finally:
+        root.destroy()
+
+
+@app.get("/pick-file")
+async def pick_file() -> Dict[str, Any]:
+    """Open a native file picker and return the real on-disk path."""
+    if not _PICK_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="A file picker is already open")
+
+    def run_picker() -> str:
+        try:
+            return _pick_file_blocking()
+        finally:
+            _PICK_LOCK.release()
+
+    try:
+        picked = await asyncio.to_thread(run_picker)
+    except Exception as exc:  # pragma: no cover - depends on host GUI stack
+        raise HTTPException(status_code=500, detail=f"File picker failed: {exc}") from exc
+
+    if not picked:
+        return {"cancelled": True}
+
+    path = Path(picked)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail=f"Selected file not found: {picked}")
+    return {
+        "cancelled": False,
+        "path": str(path.resolve()),
+        "name": path.name,
+        "size": path.stat().st_size,
+    }
+
+
+@app.get("/media")
+def media(path: str) -> FileResponse:
+    """Range-stream a local video so <video> can seek through 10 GB files."""
+    if not path:
+        raise HTTPException(status_code=400, detail="Missing path")
+    file_path = Path(path).expanduser()
+    if not file_path.is_file():
+        raise HTTPException(status_code=404, detail=f"Media file not found: {path}")
+    if file_path.suffix.lower() not in _MEDIA_EXTENSIONS:
+        raise HTTPException(status_code=415, detail="Unsupported media extension")
+
+    return FileResponse(
+        file_path,
+        headers={
+            "Accept-Ranges": "bytes",
+            "Access-Control-Expose-Headers": "Content-Range, Content-Length, Accept-Ranges",
+        },
+    )
 
 
 @app.post("/scan/start")
