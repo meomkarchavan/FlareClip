@@ -510,14 +510,56 @@ function fuseAndDeduplicateEvents(events: DetectedEvent[]): DetectedEvent[] {
   return [...nonKillEvents, ...logicalKills].sort((a, b) => a.timestampSec - b.timestampSec);
 }
 
+function sameKfVictim(a: DetectedEvent, b: DetectedEvent): boolean {
+  const ta = (a.detailText ?? '').toLowerCase().trim();
+  const tb = (b.detailText ?? '').toLowerCase().trim();
+  if (!ta || !tb) return false;
+  const va = ta.split(/\s+/).pop() ?? '';
+  const vb = tb.split(/\s+/).pop() ?? '';
+  if (va.length >= 3 && vb.length >= 3) {
+    if (va.includes(vb) || vb.includes(va) || va.slice(0, 4) === vb.slice(0, 4)) {
+      return true;
+    }
+    const setA = new Set(va);
+    const setB = new Set(vb);
+    let common = 0;
+    for (const ch of setA) if (setB.has(ch)) common++;
+    if (common / Math.max(setA.size, setB.size) >= 0.7) return true;
+  }
+  return false;
+}
+
 function countUniqueVisualKills(evList: DetectedEvent[]): {
   uniqueKills: number;
   effectiveKills: number;
 } {
   const visual = evList.filter((e) => e.source !== 'audio');
-  const killEvents = visual.filter((e) => KILL_CATEGORIES.has(e.category));
-  // Events are already deduplicated by fuseAndDeduplicateEvents, so each logical kill counts as 1
-  const uniqueKills = killEvents.length;
+  const killEvents = visual
+    .filter((e) => KILL_CATEGORIES.has(e.category))
+    .sort((a, b) => a.timestampSec - b.timestampSec);
+  const allKfEvs = killEvents.filter((e) => e.source === 'ocr');
+  const recentKfEvs: DetectedEvent[] = [];
+  let uniqueKills = 0;
+  let lastKillT = -999;
+
+  for (const ke of killEvents) {
+    const dt = ke.timestampSec - lastKillT;
+    if (ke.source === 'ocr') {
+      const isLingering = recentKfEvs.some(
+        (prev) => ke.timestampSec - prev.timestampSec < 6.5 && sameKfVictim(prev, ke)
+      );
+      recentKfEvs.push(ke);
+      if (isLingering) continue;
+      uniqueKills += 1;
+      lastKillT = ke.timestampSec;
+    } else {
+      const nearKf = allKfEvs.some((k) => Math.abs(ke.timestampSec - k.timestampSec) <= 4.5);
+      if (dt >= 1.4 && !nearKf) {
+        uniqueKills += 1;
+        lastKillT = ke.timestampSec;
+      }
+    }
+  }
   // Trust explicit game-streak medal labels as a minimum floor (DOUBLE=2, TRIPLE=3, QUAD=4, ACE=5)
   const maxStreakFromLabel = Math.max(0, ...visual.map((e) => getEventStreakFloor(e)));
   return {

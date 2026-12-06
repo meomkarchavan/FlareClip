@@ -2,9 +2,9 @@ import { GamePreset, NormalizedPoint, NormalizedRect } from './types';
 
 // Exact measured Critical Ops Renewed (16:9 / stretched PC & mobile) normalized HUD coordinates
 export const CRITICAL_OPS_KILL_FEED_ROI: NormalizedRect = {
-  x: 0.68,
+  x: 0.65,
   y: 0.22,
-  w: 0.315,
+  w: 0.345,
   h: 0.16,
 };
 
@@ -16,10 +16,10 @@ export const CRITICAL_OPS_MEDAL_LABEL_ROI: NormalizedRect = {
 };
 
 export const CRITICAL_OPS_ROUND_BANNER_ROI: NormalizedRect = {
-  x: 0.35,
-  y: 0.3,
-  w: 0.3,
-  h: 0.058,
+  x: 0.25,
+  y: 0.15,
+  w: 0.50,
+  h: 0.28,
 };
 
 export const CRITICAL_OPS_TOP_RIGHT_HP_ROI: NormalizedRect = {

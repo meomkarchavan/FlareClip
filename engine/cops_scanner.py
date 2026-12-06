@@ -76,9 +76,9 @@ YTDLP_BIN = _resolve_binary("FLARECLIP_YTDLP_BIN", "yt-dlp")
 FFPROBE_BIN = _resolve_ffprobe()
 
 # Exact Critical Ops Renewed normalized HUD coordinates (from src/cv/presets.ts)
-KILL_FEED_ROI = {"x": 0.68, "y": 0.22, "w": 0.315, "h": 0.16}
+KILL_FEED_ROI = {"x": 0.65, "y": 0.22, "w": 0.345, "h": 0.16}
 MEDAL_LABEL_ROI = {"x": 0.43, "y": 0.275, "w": 0.145, "h": 0.045}
-ROUND_BANNER_ROI = {"x": 0.35, "y": 0.3, "w": 0.3, "h": 0.058}
+ROUND_BANNER_ROI = {"x": 0.25, "y": 0.15, "w": 0.50, "h": 0.28}
 TOP_RIGHT_HP_ROI = {"x": 0.78, "y": 0.01, "w": 0.21, "h": 0.085}
 
 LEFT_ALIVE_PIPS = [
@@ -486,16 +486,17 @@ def inspect_alive_pips(frame: np.ndarray) -> Dict[str, Any]:
 def _match_banner(text: str) -> Optional[Tuple[str, str]]:
     """Return (category, tag) if text matches a round-win/victory banner, else None."""
     up = text.upper()
+    compact = re.sub(r"\s+", "", up)
     if any(ign in up for ign in IGNORED_BANNER_PHRASES):
         return None
+    if "COALITIONWIN" in compact or ("COALITION" in compact and "WIN" in compact):
+        return "round_win", "Coalition Win"
+    if "BREACHWIN" in compact or ("BREACH" in compact and "WIN" in compact):
+        return "round_win", "Breach Win"
+    if "VICTORY" in compact or "MATCHWON" in compact:
+        return "victory", "Victory"
     for kw in BANNER_KEYWORDS:
         if kw in up:
-            if "COALITION" in up:
-                return "round_win", "Coalition Win"
-            if "BREACH" in up:
-                return "round_win", "Breach Win"
-            if "VICTORY" in up or "MATCH WON" in up:
-                return "victory", "Victory"
             return "round_win", "Round Win"
     return None
 
@@ -587,7 +588,7 @@ def _scan_slice_pass1(
             # 2. Round Banner OCR (always check even if dead/round-end)
             banner_crop = crop_roi(frame, ROUND_BANNER_ROI)
             run_banner, prev_banner_sig = check_white_text_gate(
-                banner_crop, prev_banner_sig, lum_thresh=180, min_white_ratio=0.015
+                banner_crop, prev_banner_sig, lum_thresh=140, min_white_ratio=0.004
             )
             if run_banner:
                 banner_text = run_ocr_text(banner_crop, min_height=96)
@@ -652,12 +653,19 @@ def _scan_slice_pass1(
             # 5. Kill-Feed OCR
             kf_crop = crop_roi(frame, KILL_FEED_ROI)
             run_kf, prev_kf_sig = check_white_text_gate(
-                kf_crop, prev_kf_sig, lum_thresh=180, min_white_ratio=0.01
+                kf_crop, prev_kf_sig, lum_thresh=155, min_white_ratio=0.005
             )
             if run_kf:
                 kf_boxes = run_ocr_boxes(kf_crop, min_height=180)
                 aliases = [a.strip() for a in player_name.split(",") if a.strip()]
-                kf_hits = classify_killfeed_rows(kf_boxes, aliases, abs_t, detect_deaths=False)
+                # Also match without clan tag (e.g. "[HMRS]Kinqeh" -> "Kinqeh") for partial OCR reads like "RS]Kinqeh"
+                expanded_aliases = list(aliases)
+                for a in aliases:
+                    if "]" in a:
+                        bare = a.split("]", 1)[1].strip()
+                        if len(bare) >= 4 and bare not in expanded_aliases:
+                            expanded_aliases.append(bare)
+                kf_hits = classify_killfeed_rows(kf_boxes, expanded_aliases, abs_t, detect_deaths=False)
                 for row_idx, (kind, _rel_x, row_text) in enumerate(kf_hits):
                     ev: Dict[str, Any] = {
                         "id": f"ev-kf-{slice_idx}-{frame_idx}-{row_idx}",
@@ -790,14 +798,14 @@ def fuse_events(raw_events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
     for ev in others:
         if ev["source"] == "ocr":
-            # Look for medal_ocr within +-3.2s
+            # Look for medal_ocr within +-4.5s
             best_m = None
             best_dt = 999.0
             for m in medals:
                 if m["id"] in used_medals:
                     continue
                 dt = abs(m["timestampSec"] - ev["timestampSec"])
-                if dt <= 3.2 and dt < best_dt:
+                if dt <= 4.5 and dt < best_dt:
                     best_dt = dt
                     best_m = m
             if best_m is not None:
@@ -857,15 +865,55 @@ def build_candidate_moments(events: List[Dict[str, Any]]) -> List[Dict[str, Any]
     return candidates
 
 
+def _same_kf_row(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    ta = (a.get("detailText") or "").lower()
+    tb = (b.get("detailText") or "").lower()
+    if not ta or not tb:
+        return False
+    # Compare last token (victim name) with simple character overlap
+    va = ta.split()[-1]
+    vb = tb.split()[-1]
+    if len(va) >= 3 and len(vb) >= 3:
+        if va in vb or vb in va or va[:4] == vb[:4]:
+            return True
+        from difflib import SequenceMatcher
+        if SequenceMatcher(None, va, vb).ratio() >= 0.6:
+            return True
+        common = sum(1 for ch in set(va) if ch in vb)
+        if common / max(len(set(va)), len(set(vb))) >= 0.7:
+            return True
+    return False
+
+
 def _count_unique_visual_kills(ev_list: List[Dict[str, Any]]) -> Tuple[int, int]:
     visual = [e for e in ev_list if e["source"] != "audio"]
-    kill_evs = [e for e in visual if e["category"] in KILL_CATEGORIES]
+    kill_evs = sorted(
+        [e for e in visual if e["category"] in KILL_CATEGORIES],
+        key=lambda e: e["timestampSec"],
+    )
     unique_kills = 0
     last_kill_t = -999.0
+    all_kf_evs = [e for e in kill_evs if e.get("source") == "ocr"]
+    recent_kf_evs: List[Dict[str, Any]] = []
     for ke in kill_evs:
-        if ke["timestampSec"] - last_kill_t >= 1.4:
+        dt = ke["timestampSec"] - last_kill_t
+        if ke.get("source") == "ocr":
+            # Suppress if this same victim was already seen in the kill-feed within 6.5s
+            is_lingering = any(
+                (ke["timestampSec"] - prev["timestampSec"]) < 6.5 and _same_kf_row(prev, ke)
+                for prev in recent_kf_evs
+            )
+            recent_kf_evs.append(ke)
+            if is_lingering:
+                continue
             unique_kills += 1
             last_kill_t = ke["timestampSec"]
+        else:
+            # Don't count an unfused medal_ocr as a separate kill if ANY kill-feed event is within +-4.5s
+            near_kf = any(abs(ke["timestampSec"] - k["timestampSec"]) <= 4.5 for k in all_kf_evs)
+            if dt >= 1.4 and not near_kf:
+                unique_kills += 1
+                last_kill_t = ke["timestampSec"]
     max_streak = max([e.get("streakCount") or 0 for e in visual], default=0)
     return unique_kills, max(unique_kills, max_streak)
 
@@ -975,8 +1023,18 @@ def cluster_events_into_clips(
         else:
             clusters.extend(cluster_with_window(r_evs, merge_window_sec, False))
 
+    # Merge overlapping or adjacent (< 2.5s gap) clusters from the same round
+    merged_clusters: List[Tuple[List[Dict[str, Any]], bool]] = []
+    for cl, rs in clusters:
+        if merged_clusters:
+            prev_cl, prev_rs = merged_clusters[-1]
+            if cl[0]["timestampSec"] - prev_cl[-1]["timestampSec"] <= 2.5:
+                merged_clusters[-1] = (prev_cl + cl, prev_rs or rs)
+                continue
+        merged_clusters.append((cl, rs))
+
     clips: List[Dict[str, Any]] = []
-    for idx, (cluster, is_round_scoped) in enumerate(clusters):
+    for idx, (cluster, is_round_scoped) in enumerate(merged_clusters):
         first_t = cluster[0]["timestampSec"]
         last_t = cluster[-1]["timestampSec"]
         rw_end_ev = next((e for e in cluster if e["category"] == "round_win"), None)
@@ -987,6 +1045,11 @@ def cluster_events_into_clips(
             end_candidate = max(end_candidate, rw_end_ev["timestampSec"] + 3.0)
         end_sec = min(duration_sec, round(end_candidate, 2))
         _, eff_kills = _count_unique_visual_kills(cluster)
+        if eff_kills == 0:
+            continue
+        # Skip medal-only single-event clips (e.g. spectated teammate Headshot/Clutch)
+        if not any("killfeed" in e.get("fusedSources", []) for e in cluster) and eff_kills <= 1:
+            continue
 
         clutches = [e["clutchContext"] for e in cluster if e.get("clutchContext")]
         best_clutch = sorted(clutches, key=lambda c: int(c.replace("1v", "") or 0), reverse=True)[0] if clutches else None
